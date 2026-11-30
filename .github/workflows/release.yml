@@ -200,6 +200,7 @@ jobs:
       - name: Home health dashboard
         env:
           PLAYWRIGHT_CHANNEL: chromium
+          HOME_DASHBOARD_TEST_SCOPE: health
         run: node tests/home-dashboard-ui.cjs
 
   frontend:

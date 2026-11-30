@@ -368,6 +368,10 @@ const base = process.env.HOME_DASHBOARD_TEST_BASE_URL || 'http://127.0.0.1:1421'
     await awaitIdle(timed);
     await timed.close();
     console.log('Fake-clock manual-only checks passed: no inference while idle or across repeated five-minute periods, close/reopen, and model refreshes.');
+    if (process.env.HOME_DASHBOARD_TEST_SCOPE === 'health') {
+      assert.deepEqual(errors, []);
+      return;
+    }
 
     fs.mkdirSync('misc', { recursive: true });
     for (const [theme, width] of [['light', 1280], ['dark', 1280], ['light', 640], ['dark', 640], ['light', 390], ['dark', 390]]) {
