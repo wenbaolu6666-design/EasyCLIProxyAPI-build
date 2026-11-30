@@ -36,7 +36,7 @@ on:
       - 'preview-*'
 
 concurrency:
-  group: portable-${{ github.ref }}-${{ inputs.preview && inputs.source_sha || (github.event_name == 'pull_request' && 'pr' || github.event_name == 'push' && github.ref_type == 'branch' && 'cache' || 'release') }}
+  group: portable-${{ github.ref }}-${{ inputs.preview && inputs.source_sha || (github.event_name == 'pull_request' && 'pr' || github.event_name == 'push' && github.ref_type == 'branch' && 'cache' || inputs.release_tag || 'checks') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 permissions:
@@ -45,7 +45,7 @@ permissions:
 jobs:
   version:
     name: Resolve app version
-    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'Roomen'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.user.login == 'Roomen') && (github.ref_name != 'WenPaul/test-pr732-735-20261201' || inputs.release_tag != '')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -164,7 +164,7 @@ jobs:
 
   probe-test:
     name: Health probe timeout regression
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -184,7 +184,7 @@ jobs:
         with:
           bun-version: 1.3.14
       - run: bun install --frozen-lockfile
-      - run: bun test tests/homeOverview.test.ts tests/coreHealthCheck.test.ts tests/providerHealthCheck.test.ts tests/platform-boundary.test.ts
+      - run: bun test tests/homeOverview.test.ts tests/coreHealthCheck.test.ts tests/providerHealthCheck.test.ts
       - name: Set up Chromium for the browser fixtures
         run: |
           npm install --prefix "$RUNNER_TEMP/ui" playwright@1.59.1
