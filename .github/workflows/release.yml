@@ -173,7 +173,8 @@ jobs:
         env:
           RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
           EVENT_NAME: ${{ github.event_name }}
-          MIAOMIAO_PREVIEW: ${{ inputs.preview }}
+          # Use the existing Windows x64 matrix for this fork's local test package.
+          MIAOMIAO_PREVIEW: ${{ inputs.preview || github.ref_name == 'WenPaul/test-credential-quota-20261202' }}
           MACOS_RUNNER: ${{ inputs.macos_runner || '' }}
         run: node scripts/release-matrix.mjs >> "$GITHUB_OUTPUT"
 
@@ -587,6 +588,7 @@ jobs:
     name: Publish GitHub release
     if: >-
       always()
+      && github.ref_name != 'WenPaul/test-credential-quota-20261202'
       && !inputs.preview && github.event_name != 'pull_request'
       && needs.version.result == 'success'
       && needs.build.result == 'success'
