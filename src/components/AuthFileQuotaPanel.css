@@ -259,7 +259,7 @@
   }
 }
 
-.credential-quota-dense .credential-quota-row:only-child {
+.credential-quota-dense > .credential-quota-rows > .credential-quota-row:only-child {
   grid-column: 1 / -1;
 }
 

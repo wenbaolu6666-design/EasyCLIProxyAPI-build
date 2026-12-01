@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { I18nProvider } from '../../src/i18n';
 import { AuthFileManagementPage } from '../../src/pages/AuthFileManagementPage';
+import { parsePluginCredentialQuota } from '../../src/services/pluginCredentialQuota';
 import { updateQuotaCache } from '../../src/services/quotaCache';
 import { quotaKey, type QuotaState } from '../../src/services/quotaService';
 import '../../src/styles/index.css';
@@ -71,6 +72,13 @@ updateQuotaCache(Object.fromEntries(files.map((file, index) => {
       resetAtMs: startedAt + 3 * 3600000,
       detail: row === 0 ? 'Gemini models' : 'You have used some of your limit. It will fully reset at the time shown above. The exact reset time and the remaining quota are shown on this card.',
     }));
+  }
+  if (params.has('summaryQuota') && index === 4) {
+    quota.rows = parsePluginCredentialQuota({ summary: [
+      { label: '开放平台现金余额', value: 99.87, format: 'currency', currency: 'CNY' },
+      { label: '累计消费', value: 3.13, format: 'currency', currency: 'CNY' },
+      { label: 'Plus 有效期至 2026-12-26 19:53', value: 100, unit: '%' },
+    ] }).rows;
   }
   return [quotaKey(file), quota];
 })));

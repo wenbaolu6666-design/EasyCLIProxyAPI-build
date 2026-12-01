@@ -72,7 +72,7 @@ const fs = require('node:fs/promises');
       }
     };
     await fs.mkdir(screenshotDir, { recursive: true });
-    await open('locale=en&longQuota=1');
+    await open('locale=en&longQuota=1&summaryQuota=1');
     await page.getByRole('radio', { name: 'Stacked', exact: true }).click();
     for (const [width, sideBySide] of [[1800, true], [320, false]]) {
       await page.setViewportSize({ width, height: 1000 });
@@ -95,6 +95,22 @@ const fs = require('node:fs/promises');
       assert.equal(firstPair.wrapped, true, `${width}px viewport: long quota details wrap`);
       assert.equal(firstPair.wholeDetailVisible, true, `${width}px viewport: wrapped details stay visible`);
       await grid.screenshot({ path: path.join(screenshotDir, `quota-windows-${width}.png`) });
+
+      const summary = card(5).locator('.credential-quota');
+      const disclosure = summary.locator('.credential-quota-more > summary');
+      await disclosure.click();
+      const rows = await summary.locator('.credential-quota-row:visible').evaluateAll(nodes => nodes.map(node => {
+        const { left, right, top, width } = node.getBoundingClientRect();
+        return { left, right, top, width };
+      }));
+      assert.equal(rows.length, 3);
+      const [balance, spending, expiry] = rows;
+      assert.equal(Math.abs(balance.top - spending.top) < 1 && balance.right <= spending.left, sideBySide, `${width}px viewport: cash balance and spending use the same layout as quota windows`);
+      assert.ok(expiry.top > spending.top && Math.abs(expiry.left - balance.left) < 1, `${width}px viewport: expiry starts in the first column below`);
+      assert.ok(rows.every(row => Math.abs(row.width - balance.width) < 1), `${width}px viewport: all summary items have equal width`);
+      assert.equal(await summary.locator('.credential-quota-track').count(), 0);
+      await summary.screenshot({ path: path.join(screenshotDir, `quota-amounts-${width}.png`) });
+      await disclosure.click();
     }
     await page.setViewportSize({ width: 1800, height: 1000 });
     await page.getByRole('radio', { name: 'Even rows', exact: true }).click();
@@ -104,7 +120,7 @@ const fs = require('node:fs/promises');
     if (process.argv.includes('--quota-layout')) {
       assert.deepEqual(errors, []);
       assert.deepEqual(externalRequests, []);
-      console.log('PASS: equal-width quota windows, narrow stacking, complete wrapping and no empty quota track.');
+      console.log('PASS: equal-width quota windows and summary values, narrow stacking, complete wrapping and no empty quota track.');
       return;
     }
     assert.equal(await cards().count(), 10, 'Default page contains ten of twelve credentials');

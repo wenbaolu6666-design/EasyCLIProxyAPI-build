@@ -126,7 +126,6 @@ export function AuthFileQuotaPanel({
       forecastTooltip,
     ].filter(Boolean).join(' · ') || undefined;
     const isInformational = percent === null && Boolean(row.detail);
-    const isWideRow = row.kind === 'cloud-credits' || isInformational;
     const isRedundantRatio = Boolean(
       !row.preserveDetail
       && dense
@@ -137,7 +136,7 @@ export function AuthFileQuotaPanel({
 
     return (
       <div
-        className={`credential-quota-row ${tone}${isWideRow ? ' is-wide-row' : ''}${onInspectWindow ? ' is-inspectable' : ''}`}
+        className={`credential-quota-row ${tone}${row.kind === 'cloud-credits' ? ' is-wide-row' : ''}${onInspectWindow ? ' is-inspectable' : ''}`}
         style={percent === null ? undefined : { '--quota-color': requestRateColor(percent / 100) } as CSSProperties}
         key={`${row.label}-${rowIndex}`}
         onClick={onInspectWindow ? (event) => {

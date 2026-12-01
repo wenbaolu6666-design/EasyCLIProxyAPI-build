@@ -38,7 +38,7 @@ it('keeps both Antigravity windows compact when the weekly detail is long', () =
   expect(html.match(/role="progressbar"/g)).toHaveLength(2);
 });
 
-it('renders plugin summary values without empty quota tracks', () => {
+it('keeps plugin summary values compact without empty quota tracks', () => {
   const html = renderDense(parsePluginCredentialQuota({ summary: [
     { label: 'Platform cash balance', value: 99.87, format: 'currency', currency: 'CNY' },
     { label: 'Total spending', value: 3.13, format: 'currency', currency: 'CNY' },
@@ -48,6 +48,7 @@ it('renders plugin summary values without empty quota tracks', () => {
   expect(html).toContain('3.13');
   expect(html).toContain('Plus expires on 2026-12-26 19:53');
   expect(html).toContain('100 %');
+  expect(html).not.toContain('is-wide-row');
   expect(html).not.toContain('credential-quota-track');
   expect(html).not.toContain('<strong>—');
 });
