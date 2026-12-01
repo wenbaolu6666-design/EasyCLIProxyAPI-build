@@ -69,7 +69,7 @@ updateQuotaCache(Object.fromEntries(files.map((file, index) => {
       label: `${row < 2 ? 'Gemini' : 'Claude'} Models · ${row % 2 ? 'Weekly' : 'Five Hour'} Limit Remaining`,
       remainingPercent: row % 2 ? 100 : 75,
       resetAtMs: startedAt + 3 * 3600000,
-      detail: 'You have used some of your five-hour limit, it will fully reset at the time shown above.',
+      detail: row === 0 ? 'Gemini models' : 'You have used some of your limit. It will fully reset at the time shown above. The exact reset time and the remaining quota are shown on this card.',
     }));
   }
   return [quotaKey(file), quota];

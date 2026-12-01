@@ -125,9 +125,8 @@ export function AuthFileQuotaPanel({
       forecastLabel ? t('ui.credQuota.estCompact', { value: forecastLabel }) : undefined,
       forecastTooltip,
     ].filter(Boolean).join(' · ') || undefined;
-    const isWideRow = row.kind === 'cloud-credits'
-      || (percent === null && Boolean(row.detail))
-      || Boolean(row.detail && row.detail.length > 24);
+    const isInformational = percent === null && Boolean(row.detail);
+    const isWideRow = row.kind === 'cloud-credits' || isInformational;
     const isRedundantRatio = Boolean(
       !row.preserveDetail
       && dense
@@ -148,24 +147,28 @@ export function AuthFileQuotaPanel({
       >
         <div className="credential-quota-label">
           <span title={row.label}>{row.label}</span>
-          <strong>
-            {row.quotaAvailable
-              ? t('quota.service.antigravity.available')
-              : percent === null
-                ? '—'
-                : `${Math.round(percent)}%`}
-          </strong>
+          {row.quotaAvailable || !isInformational ? (
+            <strong>
+              {row.quotaAvailable
+                ? t('quota.service.antigravity.available')
+                : percent === null
+                  ? <>—<span className="sr-only">{t('authFiles.settings.quotaUnknown')}</span></>
+                  : `${Math.round(percent)}%`}
+            </strong>
+          ) : null}
         </div>
-        <div
-          className="credential-quota-track"
-          role={percent === null ? undefined : 'progressbar'}
-          aria-label={`${row.label} · ${t('authFiles.settings.quotaRemaining')}`}
-          aria-valuemin={percent === null ? undefined : 0}
-          aria-valuemax={percent === null ? undefined : 100}
-          aria-valuenow={percent ?? undefined}
-        >
-          {percent === null ? <span className="sr-only">{t('authFiles.settings.quotaUnknown')}</span> : <i style={{ width: `${percent}%` }} />}
-        </div>
+        {percent !== null ? (
+          <div
+            className="credential-quota-track"
+            role="progressbar"
+            aria-label={`${row.label} · ${t('authFiles.settings.quotaRemaining')}`}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={percent}
+          >
+            <i style={{ width: `${percent}%` }} />
+          </div>
+        ) : null}
         {hasWindowUsage || reset ? (
           <div className="credential-quota-window-footer">
             {hasWindowUsage ? (
