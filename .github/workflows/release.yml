@@ -126,7 +126,7 @@ jobs:
             fi
             version="${base_version}-preview.${preview_stamp}"
           elif [[ "$event_name" == "workflow_dispatch" && "$ref_name" == "WenPaul/test-stepcode-client-20261202" && -z "$release_tag" ]]; then
-            version="$(node scripts/version.mjs "0.3.126-test.stepcode-client.20261202.1")"
+            version="$(node scripts/version.mjs "0.3.126-test.stepcode-client.20261202.2")"
             release_tag="v$version"
           elif [ -z "$release_tag" ]; then
             release_tag="v$source_version"
