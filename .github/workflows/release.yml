@@ -125,6 +125,9 @@ jobs:
               release_tag="preview-${preview_stamp}"
             fi
             version="${base_version}-preview.${preview_stamp}"
+          elif [[ "$event_name" == "workflow_dispatch" && "$ref_name" == "WenPaul/step-plan-native-oauth" && -z "$release_tag" ]]; then
+            version="$(node scripts/version.mjs "0.3.125-test.step-plan-native.20261202.1")"
+            release_tag="v$version"
           elif [ -z "$release_tag" ]; then
             release_tag="v$source_version"
             version="$source_version"
@@ -175,7 +178,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           MIAOMIAO_PREVIEW: ${{ inputs.preview }}
           MACOS_RUNNER: ${{ inputs.macos_runner || '' }}
-        run: node scripts/release-matrix.mjs >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ "$GITHUB_REF_NAME" == "WenPaul/step-plan-native-oauth" ]]; then
+            echo 'is_preview=true' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"runner":"windows-2025","os":"windows","display_os":"Windows","arch":"amd64","suffix":"zip"}]}' >> "$GITHUB_OUTPUT"
+          else
+            node scripts/release-matrix.mjs >> "$GITHUB_OUTPUT"
+          fi
 
   frontend:
     name: Build shared frontend
@@ -256,13 +265,63 @@ jobs:
           CORE_VERSION_PIN: ${{ vars.CORE_VERSION_PIN }}
         # A release tag (or stable workflow_dispatch release) builds the kernel pinned in
         # core-version.txt; branch/PR builds keep following the upstream latest release.
-        run: node scripts/update-bundled-core.mjs ${{ (github.ref_type == 'tag' || inputs.from_tag_push == true || (inputs.release_tag != '' && !inputs.prerelease)) && '--freeze' || '' }}
+        run: node scripts/update-bundled-core.mjs ${{ (github.ref_type == 'tag' || inputs.from_tag_push == true || github.ref_name == 'WenPaul/step-plan-native-oauth' || (inputs.release_tag != '' && !inputs.prerelease)) && '--freeze' || '' }}
       - name: Restore bundled core archive
         id: core-cache
         uses: actions/cache/restore@v5
         with:
           path: cpa-core
           key: core-v2-${{ matrix.os }}-${{ matrix.arch }}-${{ hashFiles('core-version.txt') }}
+      - uses: actions/setup-go@v5
+        if: github.ref_name == 'WenPaul/step-plan-native-oauth'
+        with:
+          go-version: '1.27.0'
+      - name: Build and test the bundled Step Plan core
+        if: github.ref_name == 'WenPaul/step-plan-native-oauth'
+        shell: pwsh
+        run: |
+          $core = Join-Path $env:RUNNER_TEMP 'cli-proxy-api-step-plan'
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'scripts/native-step-plan-core.patch'
+          git clone --depth 1 --branch v8.1.11 https://github.com/router-for-me/CLIProxyAPI.git $core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $base = (git -C $core rev-parse HEAD).Trim()
+          if ($base -ne '52532d8f3d082d21360a192c6d76c8783847de97') { throw "Unexpected CLIProxyAPI commit $base" }
+          git -C $core apply --unidiff-zero --check $patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $core apply --unidiff-zero $patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $gcc = @(
+            (Get-Command gcc.exe -ErrorAction SilentlyContinue).Source
+            'C:\mingw64\bin\gcc.exe'
+            'C:\msys64\mingw64\bin\gcc.exe'
+            'C:\msys64\ucrt64\bin\gcc.exe'
+          ) | Where-Object {
+            $_ -and (Test-Path -LiteralPath $_) -and ((& $_ -dumpmachine) -match '^x86_64-w64-mingw32$')
+          } | Select-Object -First 1
+          if (!$gcc) { throw 'The Windows runner does not provide amd64 MinGW' }
+          $env:PATH = (Split-Path -Parent $gcc) + ';' + $env:PATH
+          $env:CC = 'gcc'
+          $env:CGO_ENABLED = '1'
+          $out = Join-Path $env:RUNNER_TEMP 'step-plan-core-package'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $exe = Join-Path $out 'cli-proxy-api.exe'
+          $coreVersion = 'v8.1.11-test.step-plan-native.20261202.1'
+          Push-Location $core
+          try {
+            go test -run 'TestStepPlan' ./internal/auth/stepplan ./internal/runtime/executor
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            go build -trimpath "-ldflags=-s -w -X main.Version=$coreVersion -X main.Commit=$base" -o $exe ./cmd/server
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item -LiteralPath 'config.example.yaml','LICENSE' -Destination $out
+          } finally { Pop-Location }
+          $reported = (& $exe --version | Out-String).Trim()
+          if ($reported -notlike "*$coreVersion*") { throw "Unexpected test core version: $reported" }
+          Write-Host $reported
+          New-Item -ItemType Directory -Path cpa-core -Force | Out-Null
+          $asset = 'CLIProxyAPI_8.1.11_windows_amd64.zip'
+          Compress-Archive -Path (Join-Path $out '*') -DestinationPath (Join-Path 'cpa-core' $asset) -Force
+          $hash = (Get-FileHash -LiteralPath (Join-Path 'cpa-core' $asset) -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $asset" | Set-Content -LiteralPath 'cpa-core/checksums.txt' -Encoding ascii
       - name: Apply release version
         run: node scripts/set-version.mjs "${{ needs.version.outputs.version }}"
       - name: Resolve release package name
@@ -360,6 +419,14 @@ jobs:
           --arch "${{ matrix.arch }}"
           --download true
         shell: bash
+      - name: Keep this test package on its paired core
+        if: github.ref_name == 'WenPaul/step-plan-native-oauth'
+        shell: pwsh
+        run: |
+          $manifest = 'release/${{ steps.package.outputs.stem }}/portable-app.json'
+          $data = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json -AsHashtable
+          $data['autoUpdate'] = $false
+          $data | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifest -Encoding utf8NoBOM
       - name: Prepare headless portable directory
         if: env.BUILD_WEBUI == 'true'
         run: >-
