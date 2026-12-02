@@ -61,6 +61,7 @@ import grokIcon from "../assets/icons/grok.svg";
 import devinIcon from "../assets/icons/devin.svg";
 import copilotIcon from "../assets/icons/copilot.svg";
 import metaIcon from "../assets/icons/meta.svg";
+import stepPlanIcon from '../assets/icons/step-plan.svg';
 import openaiIcon from "../assets/icons/openai-light.svg";
 import deepseekIcon from "../assets/icons/deepseek.svg";
 import geminiIcon from "../assets/icons/gemini.svg";
@@ -69,7 +70,7 @@ import vertexIcon from '../assets/icons/vertex.svg';
 type AuthMethod = "oauth" | "api";
 type SetupStep = 1 | 2;
 
-type OAuthProviderId = "codex" | "claude" | "antigravity" | "kimi" | "xai" | "devin" | "copilot" | "meta";
+type OAuthProviderId = "codex" | "claude" | "antigravity" | "kimi" | "xai" | "devin" | "copilot" | "meta" | "step-plan";
 
 type OAuthProviderInfo = {
   id: OAuthProviderId;
@@ -87,6 +88,7 @@ const oauthProviders: OAuthProviderInfo[] = [
   { id: "devin", name: "Devin OAuth", icon: devinIcon, descriptionKey: "easyMode.oauth.providerDesc.devin" },
   { id: "copilot", name: "GitHub Copilot OAuth", icon: copilotIcon, descriptionKey: "easyMode.oauth.providerDesc.copilot" },
   { id: "meta", name: "Muse (Meta) OAuth", icon: metaIcon, descriptionKey: "easyMode.oauth.providerDesc.meta" },
+  { id: "step-plan", name: "Step Plan OAuth", icon: stepPlanIcon, descriptionKey: "easyMode.oauth.providerDesc.stepPlan" },
 ];
 
 type ApiSection = "openai-compatibility" | "deepseek" | "claude" | "gemini" | "codex" | 'interactions' | 'vertex' | 'xai' | 'meta';

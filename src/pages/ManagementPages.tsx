@@ -24,6 +24,7 @@ import grokIcon from '../assets/icons/grok.svg';
 import devinIcon from '../assets/icons/devin.svg';
 import kimiIcon from '../assets/icons/kimi-light.svg';
 import metaIcon from '../assets/icons/meta.svg';
+import stepPlanIcon from '../assets/icons/step-plan.svg';
 import { useI18n } from '../i18n';
 import { useRuntimeCapabilities } from '../services/platform';
 import { FloatingNotice, useAppNotice } from '../appNotice';
@@ -48,7 +49,7 @@ import { VertexLoginCard } from './VertexLoginCard';
 import { Select } from '../components/Select';
 import { AcpAccessPage } from './AcpAccessPage';
 
-type OAuthProviderId = 'codex' | 'claude' | 'antigravity' | 'kimi' | 'xai' | 'devin' | 'copilot' | 'meta';
+type OAuthProviderId = 'codex' | 'claude' | 'antigravity' | 'kimi' | 'xai' | 'devin' | 'copilot' | 'meta' | 'step-plan';
 type OAuthFlowStatus = 'idle' | 'waiting' | 'success' | 'error';
 
 type OAuthProviderState = {
@@ -74,6 +75,7 @@ const oauthProviders = [
   { id: 'devin' as const, name: 'Devin OAuth', icon: devinIcon },
   { id: 'copilot' as const, name: 'GitHub Copilot OAuth', icon: copilotIcon },
   { id: 'meta' as const, name: 'Muse (Meta) OAuth', icon: metaIcon },
+  { id: 'step-plan' as const, name: 'Step Plan OAuth', icon: stepPlanIcon },
 ];
 
 const OAUTH_CALLBACK_SUPPORTED = new Set<OAuthProviderId>([
