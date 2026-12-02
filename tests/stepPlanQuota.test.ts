@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import { managementApi } from '../src/services/managementApi';
 import { loadQuota, quotaProviderForFile, quotaRowsFor } from '../src/services/quotaService';
 
@@ -16,7 +16,7 @@ const snapshot = {
   },
 };
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => mock.restore());
 
 describe('native Step Plan quota', () => {
   it('shows account-level credit buckets, including an empty top-up', () => {
@@ -27,7 +27,7 @@ describe('native Step Plan quota', () => {
   });
 
   it('uses the existing native credential relay and its authorization placeholder', async () => {
-    const post = vi.spyOn(managementApi, 'post').mockResolvedValue({ status_code: 200, body: snapshot });
+    const post = spyOn(managementApi, 'post').mockResolvedValue({ status_code: 200, body: snapshot });
     const file = { provider: 'step-plan', auth_index: 'test-plan-index', name: 'step-plan-test.json' };
     expect(quotaProviderForFile(file)).toBe('step-plan');
     expect(await loadQuota(file, 'zh-CN')).toMatchObject({ status: 'success', plan: 'Token Plus', rows: [{ remainingPercent: 75 }, { remainingPercent: 0 }] });
