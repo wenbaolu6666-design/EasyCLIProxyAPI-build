@@ -1,12 +1,8 @@
 # 更新日志
 
-## v0.3.125-test.step-plan-native.20261202.4（2026-12-02）
+## 0.3.126-test.stepcode-full.20261202.2
 
-- Step Plan 凭据卡和额度页显示专用图标、套餐和积分余额。
-- 从已授权的 Step Plan 账号读取支持聊天的模型；默认渠道只展示带 Step Plan 前缀的一份模型列表，排除项适用于该渠道。
-- Windows 测试包的配套内核使用独立测试版本和归档名，部署时可与旧内核归档区分。
-
-## v0.3.125-test.step-plan-native.20261202.2（2026-12-02）
-
-- 在标准和简易 OAuth 页面新增内置 Step Plan 登录。阶跃账号授权完成后，可在 CPA 中选择 `step-plan/step-5`。
-- Windows 测试包内置配套 CLIProxyAPI 内核。建议用于验证登录、流式输出和订阅积分扣减。
+- 保留 Step Plan OAuth 登录、凭据和额度支持，配套内核为 8.1.12-test.step-plan-native.20261202.4。
+- 在「本机客户端」中识别 StepCode，可设置 CPA 网关和默认模型，并通过配置备份恢复原设置。
+- 在「Agent 使用记录」中同步、筛选 StepCode 的本地会话 Token 用量。
+- 此 Windows 测试版用于同时验收以上功能。日常使用建议选择正式版。

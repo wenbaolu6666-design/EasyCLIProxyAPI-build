@@ -125,8 +125,8 @@ jobs:
               release_tag="preview-${preview_stamp}"
             fi
             version="${base_version}-preview.${preview_stamp}"
-          elif [[ "$event_name" == "workflow_dispatch" && "$ref_name" == "WenPaul/step-plan-native-oauth" && -z "$release_tag" ]]; then
-            version="$(node scripts/version.mjs "0.3.125-test.step-plan-native.20261202.4")"
+          elif [[ "$event_name" == "workflow_dispatch" && "$ref_name" == "WenPaul/test-stepcode-with-current-step-plan-20261202" && -z "$release_tag" ]]; then
+            version="$(node scripts/version.mjs "0.3.126-test.stepcode-full.20261202.2")"
             release_tag="v$version"
           elif [ -z "$release_tag" ]; then
             release_tag="v$source_version"
@@ -179,7 +179,7 @@ jobs:
           MIAOMIAO_PREVIEW: ${{ inputs.preview }}
           MACOS_RUNNER: ${{ inputs.macos_runner || '' }}
         run: |
-          if [[ "$GITHUB_REF_NAME" == "WenPaul/step-plan-native-oauth" ]]; then
+          if [[ "$GITHUB_REF_NAME" == "WenPaul/test-stepcode-with-current-step-plan-20261202" ]]; then
             echo 'is_preview=true' >> "$GITHUB_OUTPUT"
             echo 'matrix={"include":[{"runner":"windows-2025","os":"windows","display_os":"Windows","arch":"amd64","suffix":"zip"}]}' >> "$GITHUB_OUTPUT"
           else
@@ -208,7 +208,7 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build
-          if [[ "$GITHUB_REF_NAME" == "WenPaul/step-plan-native-oauth" ]]; then
+          if [[ "$GITHUB_REF_NAME" == "WenPaul/test-stepcode-with-current-step-plan-20261202" ]]; then
             bun test tests/stepPlanQuota.test.ts
           fi
       - uses: actions/upload-artifact@v7
@@ -265,10 +265,10 @@ jobs:
           GITCODE_CORE_REPOSITORY: ${{ vars.GITCODE_CORE_REPOSITORY }}
           # Set the CORE_VERSION_PIN repository variable to freeze the bundled kernel
           # for a release, for example while an upstream tag is missing a platform.
-          CORE_VERSION_PIN: ${{ github.ref_name != 'WenPaul/step-plan-native-oauth' && vars.CORE_VERSION_PIN || '' }}
+          CORE_VERSION_PIN: ${{ github.ref_name != 'WenPaul/test-stepcode-with-current-step-plan-20261202' && vars.CORE_VERSION_PIN || '' }}
         # A release tag (or stable workflow_dispatch release) builds the kernel pinned in
         # core-version.txt; branch/PR builds keep following the upstream latest release.
-        run: node scripts/update-bundled-core.mjs ${{ (github.ref_type == 'tag' || inputs.from_tag_push == true || github.ref_name == 'WenPaul/step-plan-native-oauth' || (inputs.release_tag != '' && !inputs.prerelease)) && '--freeze' || '' }}
+        run: node scripts/update-bundled-core.mjs ${{ (github.ref_type == 'tag' || inputs.from_tag_push == true || github.ref_name == 'WenPaul/test-stepcode-with-current-step-plan-20261202' || (inputs.release_tag != '' && !inputs.prerelease)) && '--freeze' || '' }}
       - name: Restore bundled core archive
         id: core-cache
         uses: actions/cache/restore@v5
@@ -276,11 +276,11 @@ jobs:
           path: cpa-core
           key: core-v2-${{ matrix.os }}-${{ matrix.arch }}-${{ hashFiles('core-version.txt') }}
       - uses: actions/setup-go@v5
-        if: github.ref_name == 'WenPaul/step-plan-native-oauth'
+        if: github.ref_name == 'WenPaul/test-stepcode-with-current-step-plan-20261202'
         with:
           go-version: '1.27.0'
       - name: Build and test the bundled Step Plan core
-        if: github.ref_name == 'WenPaul/step-plan-native-oauth'
+        if: github.ref_name == 'WenPaul/test-stepcode-with-current-step-plan-20261202'
         shell: pwsh
         run: |
           $core = Join-Path $env:RUNNER_TEMP 'cli-proxy-api-step-plan'
@@ -423,7 +423,7 @@ jobs:
           --download true
         shell: bash
       - name: Keep this test package on its paired core
-        if: github.ref_name == 'WenPaul/step-plan-native-oauth'
+        if: github.ref_name == 'WenPaul/test-stepcode-with-current-step-plan-20261202'
         shell: pwsh
         run: |
           $manifest = 'release/${{ steps.package.outputs.stem }}/portable-app.json'
