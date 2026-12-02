@@ -125,6 +125,9 @@ jobs:
               release_tag="preview-${preview_stamp}"
             fi
             version="${base_version}-preview.${preview_stamp}"
+          elif [[ "$event_name" == "workflow_dispatch" && "$ref_name" == "WenPaul/test-stepcode-client-20261202" && -z "$release_tag" ]]; then
+            version="$(node scripts/version.mjs "0.3.126-test.stepcode-client.20261202.1")"
+            release_tag="v$version"
           elif [ -z "$release_tag" ]; then
             release_tag="v$source_version"
             version="$source_version"
@@ -175,7 +178,31 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           MIAOMIAO_PREVIEW: ${{ inputs.preview }}
           MACOS_RUNNER: ${{ inputs.macos_runner || '' }}
-        run: node scripts/release-matrix.mjs >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ "$GITHUB_REF_NAME" == "WenPaul/test-stepcode-client-20261202" ]]; then
+            echo 'is_preview=true' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"runner":"windows-2025","os":"windows","display_os":"Windows","arch":"amd64","suffix":"zip"}]}' >> "$GITHUB_OUTPUT"
+          else
+            node scripts/release-matrix.mjs >> "$GITHUB_OUTPUT"
+          fi
+
+  stepcode-tests:
+    name: Run StepCode regression tests
+    if: github.ref_name == 'WenPaul/test-stepcode-client-20261202'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: stepcode-ecpa-core
+      - name: Run focused tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p ecpa-core stepcode
 
   frontend:
     name: Build shared frontend
