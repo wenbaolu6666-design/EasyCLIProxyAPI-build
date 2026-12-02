@@ -70,7 +70,6 @@ import {
   LoaderCircle,
   MessageSquareText,
   SlidersHorizontal,
-  SquareTerminal,
   Users,
   Trash2,
   X,
@@ -86,6 +85,7 @@ import openclawIcon from '../assets/icons/openclaw.svg';
 import opencodeIcon from '../assets/icons/opencode.svg';
 import piIcon from '../assets/icons/pi-logo-on-light.svg';
 import zcodeIcon from '../assets/icons/zcode.png';
+import stepcodeIcon from '../assets/icons/stepcode.png';
 import workbuddyIcon from '../assets/icons/workbuddy.png';
 import antigravityIcon from '../assets/icons/antigravity.svg';
 import {
@@ -301,7 +301,7 @@ export const agentDefinitions: AgentDefinition[] = [
   },
   { id: 'copilot-cli', name: 'Copilot CLI', Icon: Bot, descriptionKey: 'agents.description.copilotCli' },
   { id: 'vscode-copilot', name: 'VSCode Copilot', icon: copilotIcon, monochromeIcon: true, descriptionKey: 'agents.description.vscodeCopilot' },
-  { id: 'stepcode', name: 'StepCode', Icon: SquareTerminal, descriptionKey: 'agents.description.stepcode' },
+  { id: 'stepcode', name: 'StepCode', icon: stepcodeIcon, descriptionKey: 'agents.description.stepcode' },
   { id: 'antigravity-cli', name: 'Antigravity CLI', icon: antigravityIcon, descriptionKey: 'agents.description.antigravityCli' },
   {
     id: 'workbuddy',
