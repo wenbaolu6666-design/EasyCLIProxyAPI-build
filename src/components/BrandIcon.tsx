@@ -1,4 +1,4 @@
-import { Boxes } from 'lucide-react';
+import { Boxes, SquareTerminal } from 'lucide-react';
 import openai from '../assets/icons/openai-light.svg';
 import codex from '../assets/icons/codex.svg';
 import claude from '../assets/icons/claude.svg';
@@ -30,6 +30,7 @@ const brands: [RegExp, string, boolean][] = [
 ];
 
 export function BrandIcon({ name, size = 18 }: { name: string; size?: number }) {
+  if (name.toLowerCase() === 'stepcode') return <SquareTerminal size={size} aria-hidden="true" />;
   const match = brands.find(([pattern]) => pattern.test(name));
   return match
     ? <img src={match[1]} width={size} height={size} alt="" aria-hidden="true" data-monochrome={match[2] ? 'true' : undefined} />
