@@ -2575,6 +2575,8 @@ export const zhCN: Record<string, string> = {
   'quota.service.limit.numbered': '限制 {index}',
   'quota.service.product.numbered': '产品 {index}',
   'quota.service.monthlyIncluded': '月度包含额度',
+  'quota.service.stepPlan.additionalCredits': '附加积分',
+  'quota.service.stepPlan.creditSummary': '剩余 {remaining} / {total} 积分',
   'quota.service.prepaidBalance': '预付余额',
   'quota.service.onDemand': '按量付费额度',
   'quota.service.quota': '配额',

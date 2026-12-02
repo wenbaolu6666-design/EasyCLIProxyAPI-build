@@ -73,6 +73,116 @@ index b9943a5..beb0c5f 100644
 @@ -413,0 +414,2 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 +	case "step-plan":
 +		h.RequestStepPlanToken(c)
+diff --git a/internal/auth/stepplan/catalog.go b/internal/auth/stepplan/catalog.go
+new file mode 100644
+index 0000000..9cd4986
+--- /dev/null
++++ b/internal/auth/stepplan/catalog.go
+@@ -0,0 +1,53 @@
++package stepplan
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"slices"
++)
++
++type Model struct {
++	ID        string   `json:"id"`
++	Context   int      `json:"max_input_tokens"`
++	MaxOutput int      `json:"max_output_tokens"`
++	Vision    bool     `json:"enable_vision_input"`
++	Efforts   []string `json:"reasoning_effort_support_list"`
++	Protocols []string `json:"supported_protocols"`
++}
++
++func FetchChatModels(ctx context.Context, client *http.Client, key string) ([]Model, error) {
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, BaseURL+"/models", nil)
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Authorization", "Bearer "+key)
++	req.Header.Set("Accept", "application/json")
++	safeClient := *client
++	safeClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	response, err := safeClient.Do(req)
++	if err != nil {
++		return nil, err
++	}
++	defer response.Body.Close()
++	if response.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("Step Plan model list returned HTTP %d", response.StatusCode)
++	}
++	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
++	var catalog struct {
++		Data []Model `json:"data"`
++	}
++	if err != nil || len(body) > maxResponseBytes || json.Unmarshal(body, &catalog) != nil || catalog.Data == nil {
++		return nil, errors.New("invalid Step Plan model list")
++	}
++	models := make([]Model, 0, len(catalog.Data))
++	for _, model := range catalog.Data {
++		if model.ID != "" && slices.Contains(model.Protocols, "chat") {
++			models = append(models, model)
++		}
++	}
++	return models, nil
++}
+diff --git a/internal/auth/stepplan/catalog_test.go b/internal/auth/stepplan/catalog_test.go
+new file mode 100644
+index 0000000..47160a1
+--- /dev/null
++++ b/internal/auth/stepplan/catalog_test.go
+@@ -0,0 +1,45 @@
++package stepplan
++
++import (
++	"io"
++	"net/http"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++type catalogTransport func(*http.Request) (*http.Response, error)
++
++func (f catalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	return f(req)
++}
++
++func TestStepPlanCatalogUsesOnlyChatModelsFromAccount(t *testing.T) {
++	client := &http.Client{Transport: catalogTransport(func(req *http.Request) (*http.Response, error) {
++		if req.Method != http.MethodGet || req.URL.String() != BaseURL+"/models" {
++			t.Errorf("unexpected catalog request: %s %s", req.Method, req.URL)
++		}
++		if req.Header.Get("Authorization") != "Bearer issued-key" {
++			t.Error("catalog did not use the authorized Step Plan credential")
++		}
++		return &http.Response{
++			StatusCode: http.StatusOK,
++			Body: io.NopCloser(strings.NewReader(`{"data":[
++				{"id":"step-5","supported_protocols":["chat","messages"],"max_input_tokens":1024000,"reasoning_effort_support_list":["low","max"]},
++				{"id":"step-audio","model_type":"voice"},
++				{"id":"chat-only-test","supported_protocols":["chat"],"enable_vision_input":true},
++				{"id":"messages-only","supported_protocols":["messages"]}
++			]}`)),
++		}, nil
++	})}
++	models, err := FetchChatModels(t.Context(), client, "issued-key")
++	if err != nil || len(models) != 2 {
++		t.Fatalf("got %d models, err=%v", len(models), err)
++	}
++	if models[0].ID != "step-5" || models[0].Context != 1024000 || !reflect.DeepEqual(models[0].Efforts, []string{"low", "max"}) {
++		t.Errorf("catalog metadata did not match the account response: %+v", models[0])
++	}
++	if models[1].ID != "chat-only-test" || !models[1].Vision {
++		t.Errorf("enabled chat model was lost: %+v", models[1])
++	}
++}
 diff --git a/internal/auth/stepplan/oauth.go b/internal/auth/stepplan/oauth.go
 new file mode 100644
 index 0000000..3216b93
@@ -311,20 +421,53 @@ index a75c15b..e7371f8 100644
 +		return GetStepPlanModels()
 diff --git a/internal/registry/step_plan_models.go b/internal/registry/step_plan_models.go
 new file mode 100644
-index 0000000..93b5443
+index 0000000..3ad536e
 --- /dev/null
 +++ b/internal/registry/step_plan_models.go
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,44 @@
 +package registry
 +
++type StepPlanModel struct {
++	ID                 string
++	Context, MaxOutput int
++	Vision             bool
++	Efforts            []string
++}
++
++// GetStepPlanModels supplies the built-in Chat Completions catalog when discovery is unavailable.
 +func GetStepPlanModels() []*ModelInfo {
-+	return []*ModelInfo{{
-+		ID: "step-5", Object: "model", OwnedBy: "stepfun", Type: "step-plan",
-+		DisplayName: "Step 5 (Step Plan)", ContextLength: 1024000, MaxCompletionTokens: 64000,
-+		SupportedInputModalities:  []string{"TEXT", "IMAGE", "VIDEO"},
-+		SupportedOutputModalities: []string{"TEXT"},
-+		Thinking:                  &ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}},
-+	}}
++	return BuildStepPlanModels([]StepPlanModel{
++		{ID: "step-5", Context: 1024000, MaxOutput: 64000, Vision: true, Efforts: []string{"low", "medium", "high", "xhigh", "max"}},
++		{ID: "step-5-preview", Context: 1024000, MaxOutput: 64000, Vision: true, Efforts: []string{"low", "medium", "high"}},
++		{ID: "step-3.7-flash", Context: 262144, Vision: true, Efforts: []string{"low", "medium", "high"}},
++		{ID: "step-3.5-flash", Context: 262144, Efforts: []string{"low", "medium", "high"}},
++		{ID: "step-3.5-flash-2603", Context: 262144, Efforts: []string{"low", "medium", "high"}},
++		{ID: "step-router-v1", Context: 262144},
++	})
++}
++
++func BuildStepPlanModels(models []StepPlanModel) []*ModelInfo {
++	out := make([]*ModelInfo, 0, len(models))
++	seen := make(map[string]struct{}, len(models))
++	for _, model := range models {
++		if _, ok := seen[model.ID]; ok {
++			continue
++		}
++		seen[model.ID] = struct{}{}
++		info := &ModelInfo{
++			ID: model.ID, Object: "model", OwnedBy: "stepfun", Type: "step-plan",
++			DisplayName: model.ID, ContextLength: model.Context, MaxCompletionTokens: model.MaxOutput,
++			SupportedInputModalities: []string{"TEXT"}, SupportedOutputModalities: []string{"TEXT"},
++		}
++		if model.Vision {
++			info.SupportedInputModalities = append(info.SupportedInputModalities, "IMAGE", "VIDEO")
++		}
++		if len(model.Efforts) > 0 {
++			info.Thinking = &ThinkingSupport{Levels: append([]string(nil), model.Efforts...)}
++		}
++		out = append(out, info)
++	}
++	return out
 +}
 diff --git a/internal/runtime/executor/openai_compat_executor.go b/internal/runtime/executor/openai_compat_executor.go
 index bce65d7..1945b92 100644
@@ -368,6 +511,14 @@ index 0000000..43a891b
 +		t.Fatal("unrelated executor accessed the Step Plan token")
 +	}
 +}
+diff --git a/sdk/cliproxy/service.go b/sdk/cliproxy/service.go
+index b7829b4..c112cfb 100644
+--- a/sdk/cliproxy/service.go
++++ b/sdk/cliproxy/service.go
+@@ -119 +119,2 @@ type Service struct {
+-	copilotCatalogs *copilotCatalogRefresher
++	copilotCatalogs  *copilotCatalogRefresher
++	stepPlanCatalogs stepPlanCatalogs
 diff --git a/sdk/cliproxy/service_executors.go b/sdk/cliproxy/service_executors.go
 index e2a5af9..a9aa759 100644
 --- a/sdk/cliproxy/service_executors.go
@@ -376,9 +527,108 @@ index e2a5af9..a9aa759 100644
 +	case "step-plan":
 +		s.registerExecutor(executor.NewOpenAICompatExecutor("step-plan", cfg))
 diff --git a/sdk/cliproxy/service_models.go b/sdk/cliproxy/service_models.go
-index 2e890d8..96f4f6b 100644
+index 2e890d8..2331a5a 100644
 --- a/sdk/cliproxy/service_models.go
 +++ b/sdk/cliproxy/service_models.go
 @@ -183,0 +184,2 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 +	case "step-plan":
-+		models = registry.GetStepPlanModels()
++		models = s.stepPlanModels(ctx, cfg, a)
+@@ -365 +367,6 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
+-		published = s.registerResolvedModelsForAuthFenced(a, fence, key, applyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix))
++		forcePrefix := cfg != nil && cfg.ForceModelPrefix || provider == "step-plan"
++		models = applyModelPrefixes(models, a.Prefix, forcePrefix)
++		if provider == "step-plan" {
++			models = applyExcludedModels(models, excluded)
++		}
++		published = s.registerResolvedModelsForAuthFenced(a, fence, key, models)
+diff --git a/sdk/cliproxy/step_plan_models.go b/sdk/cliproxy/step_plan_models.go
+new file mode 100644
+index 0000000..52640b6
+--- /dev/null
++++ b/sdk/cliproxy/step_plan_models.go
+@@ -0,0 +1,85 @@
++package cliproxy
++
++import (
++	"context"
++	"crypto/sha256"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/stepplan"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++type stepPlanCatalogs struct {
++	mu           sync.Mutex
++	byCredential map[[32]byte]stepPlanCatalog
++}
++
++type stepPlanCatalog struct {
++	models  []*ModelInfo
++	expires time.Time
++}
++
++func (s *Service) stepPlanModels(ctx context.Context, cfg *config.Config, auth *coreauth.Auth) []*ModelInfo {
++	key, _ := auth.Metadata["access_token"].(string)
++	key = strings.TrimSpace(key)
++	if key == "" {
++		return nil
++	}
++	globalProxy := ""
++	if cfg != nil {
++		globalProxy = cfg.ProxyURL
++	}
++	cacheKey := sha256.Sum256([]byte(key + "\x00" + auth.ProxyURL + "\x00" + globalProxy))
++	cache := &s.stepPlanCatalogs
++	now := time.Now()
++	cache.mu.Lock()
++	previous, found := cache.byCredential[cacheKey]
++	cache.mu.Unlock()
++	if found && now.Before(previous.expires) {
++		return cloneStepPlanModels(previous.models)
++	}
++
++	client := helps.NewProxyAwareHTTPClient(ctx, cfg, auth, 4*time.Second)
++	discovered, err := stepplan.FetchChatModels(ctx, client, key)
++	expires := now.Add(5 * time.Minute)
++	var models []*ModelInfo
++	switch {
++	case err == nil:
++		catalog := make([]registry.StepPlanModel, 0, len(discovered))
++		for _, model := range discovered {
++			catalog = append(catalog, registry.StepPlanModel{
++				ID: model.ID, Context: model.Context, MaxOutput: model.MaxOutput,
++				Vision: model.Vision, Efforts: model.Efforts,
++			})
++		}
++		models = registry.BuildStepPlanModels(catalog)
++	case found:
++		models, expires = previous.models, now.Add(30*time.Second)
++	default:
++		models, expires = registry.GetStepPlanModels(), now.Add(30*time.Second)
++	}
++	cache.mu.Lock()
++	if cache.byCredential == nil {
++		cache.byCredential = make(map[[32]byte]stepPlanCatalog)
++	}
++	if len(cache.byCredential) >= 128 {
++		clear(cache.byCredential)
++	}
++	cache.byCredential[cacheKey] = stepPlanCatalog{models: models, expires: expires}
++	cache.mu.Unlock()
++	return cloneStepPlanModels(models)
++}
++
++func cloneStepPlanModels(models []*ModelInfo) []*ModelInfo {
++	out := make([]*ModelInfo, 0, len(models))
++	for _, model := range models {
++		cloned := cloneModelInfoForCatalogRoute(model)
++		out = append(out, &cloned)
++	}
++	return out
++}

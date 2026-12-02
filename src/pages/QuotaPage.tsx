@@ -47,6 +47,7 @@ import devinIcon from '../assets/icons/devin.svg';
 import geminiIcon from '../assets/icons/gemini.svg';
 import kimiIcon from '../assets/icons/kimi-light.svg';
 import metaIcon from '../assets/icons/meta.svg';
+import stepPlanIcon from '../assets/icons/step-plan.svg';
 import zaiIcon from '../assets/icons/zai.svg';
 import { loadZaiCodingPlanFiles } from '../services/zaiQuota';
 import { managementApi, normalizeAuthIndex, readBoolean, readString, responseList } from '../services/managementApi';
@@ -85,11 +86,12 @@ const providerMeta: Record<QuotaDisplayProvider, { label: string; icon: string }
   devin: { label: 'Devin', icon: devinIcon },
   copilot: { label: 'GitHub Copilot', icon: copilotIcon },
   meta: { label: 'Muse', icon: metaIcon },
+  'step-plan': { label: 'Step Plan', icon: stepPlanIcon },
   zai: { label: 'z.ai', icon: zaiIcon },
   antigravity: { label: 'Antigravity', icon: antigravityIcon },
 };
 
-const providerOrder: QuotaDisplayProvider[] = ['claude', 'antigravity', 'codex', 'xai', 'kimi', 'zai', 'devin', 'copilot', 'meta', 'plugin'];
+const providerOrder: QuotaDisplayProvider[] = ['claude', 'antigravity', 'codex', 'xai', 'kimi', 'zai', 'devin', 'copilot', 'meta', 'step-plan', 'plugin'];
 const REFRESH_CONCURRENCY = 4;
 const QUOTA_PAGE_SIZE = 20;
 const QUOTA_UI_STORAGE_KEY = 'cpa-gui.quota-ui.v1';

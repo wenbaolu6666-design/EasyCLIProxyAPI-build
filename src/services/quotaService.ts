@@ -40,7 +40,7 @@ const quotaText = (
 ) => translate(getCurrentLocale(), key, variables);
 
 export type AuthFile = Record<string, unknown>;
-export type QuotaProvider = 'claude' | 'codex' | 'kimi' | 'xai' | 'antigravity' | 'devin' | 'copilot' | 'meta' | 'zai';
+export type QuotaProvider = 'claude' | 'codex' | 'kimi' | 'xai' | 'antigravity' | 'devin' | 'copilot' | 'meta' | 'zai' | 'step-plan';
 export type QuotaStatus = 'idle' | 'loading' | 'success' | 'error';
 export type QuotaRow = {
   kind?: 'cloud-credits';
@@ -117,6 +117,7 @@ const endpointByProvider: Record<QuotaProvider, string> = {
   claude: 'https://api.anthropic.com/api/oauth/usage',
   codex: 'https://chatgpt.com/backend-api/wham/usage',
   kimi: 'https://api.kimi.com/coding/v1/usages',
+  'step-plan': 'https://api.stepfun.com/step_plan/v1/usage',
   zai: 'https://api.z.ai/api/monitor/usage/quota/limit',
   xai: 'https://cli-chat-proxy.grok.com/v1/billing',
   antigravity: 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
@@ -153,6 +154,7 @@ const headersByProvider: Record<QuotaProvider, Record<string, string>> = {
     'User-Agent': 'codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)',
   },
   kimi: { Authorization: 'Bearer $TOKEN$' },
+  'step-plan': { Authorization: 'Bearer $TOKEN$', Accept: 'application/json' },
   zai: { Authorization: 'Bearer $TOKEN$', Accept: 'application/json' },
   xai: {
     Authorization: 'Bearer $TOKEN$',
@@ -179,7 +181,7 @@ export const providerForFile = (file: AuthFile): QuotaProvider | null => {
   if (value === 'muse') return 'meta';
   if (value === 'github-copilot') return 'copilot';
   if (isZaiProviderAlias(value)) return 'zai';
-  if (['claude', 'codex', 'kimi', 'xai', 'antigravity', 'devin', 'copilot', 'meta'].includes(value)) {
+  if (['claude', 'codex', 'kimi', 'xai', 'antigravity', 'devin', 'copilot', 'meta', 'step-plan'].includes(value)) {
     return value as QuotaProvider;
   }
   return zaiMonitorOrigin(readString(file, 'base_url', 'base-url', 'baseUrl')) ? 'zai' : null;
@@ -550,6 +552,41 @@ const metaQuotaRows = (quota: MetaQuotaData): QuotaRow[] => quota.windows.map((w
   resetAtMs: quotaResetInstant(window.resetAt),
 }));
 
+const stepPlanQuota = (payload: unknown, locale: AppLocale) => {
+  const data = parseBody(payload);
+  const quota = isRecord(data) && isRecord(data.quota) ? data.quota : {};
+  const plan = isRecord(data) && isRecord(data.plan) ? data.plan : {};
+  const subscription = isRecord(plan.subscription) ? plan.subscription : {};
+  const number = new Intl.NumberFormat(locale);
+  const rows: QuotaRow[] = [];
+  const buckets = Array.isArray(quota.credit_buckets) ? quota.credit_buckets : [];
+  for (const entry of buckets) {
+    if (!isRecord(entry)) continue;
+    const total = numberValue(entry.total);
+    const remaining = numberValue(entry.remaining);
+    if (total === null || total <= 0 || remaining === null || remaining < 0) continue;
+    const type = readString(entry, 'type');
+    const label = type === 'subscription'
+      ? translate(locale, 'quota.service.monthlyIncluded')
+      : translate(locale, 'quota.service.stepPlan.additionalCredits');
+    rows.push({
+      label,
+      remainingPercent: clampPercent(remaining * 100 / total),
+      resetAtMs: quotaResetInstant(entry.resets_at_ms),
+      detail: translate(locale, 'quota.service.stepPlan.creditSummary', {
+        remaining: number.format(remaining),
+        total: number.format(total),
+      }),
+      preserveDetail: true,
+    });
+  }
+  const expiry = quotaResetInstant(subscription.expires_at_ms);
+  return {
+    rows,
+    plan: readString(plan, 'name') || undefined,
+    subscriptionActiveUntil: expiry === undefined ? undefined : new Date(expiry).toISOString(),
+  };
+};
 export const quotaRowsFor = (
   provider: QuotaProvider,
   payload: unknown,
@@ -564,6 +601,7 @@ export const quotaRowsFor = (
     return quota ? metaQuotaRows(quota) : [];
   }
   if (provider === 'zai') return zaiQuotaRows(payload, locale);
+  if (provider === 'step-plan') return stepPlanQuota(payload, locale).rows;
   if (provider === 'devin') return readDevinQuota(payload).windows.map((window) => ({
     label: quotaText(window.id === 'daily' ? 'quota.service.daily' : 'quota.service.weekly'),
     remainingPercent: window.remainingPercent,
@@ -1359,6 +1397,11 @@ async function loadQuotaSnapshot(file: AuthFile, locale: AppLocale = getCurrentL
     if (booleanValue(file.disabled) === true) throw new Error(quotaText('quota.fileDisabled'));
     if (provider === 'copilot') return await callCopilotQuota(file);
     if (provider === 'meta') return await callMetaQuota(file);
+    if (provider === 'step-plan') {
+      const snapshot = stepPlanQuota(await callUpstreamQuota(file, provider), locale);
+      if (snapshot.rows.length === 0) throw new Error(quotaText('quota.service.error.unrecognized'));
+      return { status: 'success', ...snapshot, fetchedAt: Date.now() };
+    }
     const codexMetadata = provider === 'codex' ? resolveCodexMetadata(file) : undefined;
     const codexAccountId = codexMetadata?.accountId || '';
     const codexOrganizationId = provider === 'codex' ? codexOrganizationIdFor(file) : '';

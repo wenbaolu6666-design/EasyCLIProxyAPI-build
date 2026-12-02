@@ -2576,6 +2576,8 @@ export const en: Record<MessageKey, string> = {
   'quota.service.limit.numbered': 'Limit {index}',
   'quota.service.product.numbered': 'Product {index}',
   'quota.service.monthlyIncluded': 'Monthly included quota',
+  'quota.service.stepPlan.additionalCredits': 'Additional credits',
+  'quota.service.stepPlan.creditSummary': '{remaining} of {total} credits remaining',
   'quota.service.prepaidBalance': 'Prepaid balance',
   'quota.service.onDemand': 'On-demand quota',
   'quota.service.quota': 'Quota',

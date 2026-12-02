@@ -719,6 +719,7 @@ const providerLabel = (file: AuthFile) => {
   const provider = credentialProvider(file);
   if (provider === 'xai') return 'xAI';
   if (provider === 'copilot') return 'GitHub Copilot';
+  if (provider === 'step-plan') return 'Step Plan';
   return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : '';
 };
 

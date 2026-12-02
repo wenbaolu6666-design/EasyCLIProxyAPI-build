@@ -31,7 +31,7 @@ if (!targetOS || !targetArch) throw new Error(`Unsupported target: ${process.pla
 if (!existsSync(binary)) throw new Error(`${isWebVariant ? 'WebUI' : 'GUI'} binary not found: ${binary}`);
 
 const rawVersion = (await readFile(join(root, 'core-version.txt'), 'utf8')).trim();
-if (!/^v?\d+(?:\.\d+)+$/.test(rawVersion)) throw new Error(`Invalid core-version.txt: ${rawVersion}`);
+if (!/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*)?$/.test(rawVersion)) throw new Error(`Invalid core-version.txt: ${rawVersion}`);
 const version = rawVersion.replace(/^v/i, '');
 const appVersion = await readAppVersion();
 const extension = targetOS === 'windows' ? 'zip' : 'tar.gz';

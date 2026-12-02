@@ -126,7 +126,7 @@ jobs:
             fi
             version="${base_version}-preview.${preview_stamp}"
           elif [[ "$event_name" == "workflow_dispatch" && "$ref_name" == "WenPaul/step-plan-native-oauth" && -z "$release_tag" ]]; then
-            version="$(node scripts/version.mjs "0.3.125-test.step-plan-native.20261202.2")"
+            version="$(node scripts/version.mjs "0.3.125-test.step-plan-native.20261202.3")"
             release_tag="v$version"
           elif [ -z "$release_tag" ]; then
             release_tag="v$source_version"
@@ -208,6 +208,9 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build
+          if [[ "$GITHUB_REF_NAME" == "WenPaul/step-plan-native-oauth" ]]; then
+            bunx --no-install vitest run tests/stepPlanQuota.test.ts
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: release-frontend
@@ -262,7 +265,7 @@ jobs:
           GITCODE_CORE_REPOSITORY: ${{ vars.GITCODE_CORE_REPOSITORY }}
           # Set the CORE_VERSION_PIN repository variable to freeze the bundled kernel
           # for a release, for example while an upstream tag is missing a platform.
-          CORE_VERSION_PIN: ${{ vars.CORE_VERSION_PIN }}
+          CORE_VERSION_PIN: ${{ github.ref_name != 'WenPaul/step-plan-native-oauth' && vars.CORE_VERSION_PIN || '' }}
         # A release tag (or stable workflow_dispatch release) builds the kernel pinned in
         # core-version.txt; branch/PR builds keep following the upstream latest release.
         run: node scripts/update-bundled-core.mjs ${{ (github.ref_type == 'tag' || inputs.from_tag_push == true || github.ref_name == 'WenPaul/step-plan-native-oauth' || (inputs.release_tag != '' && !inputs.prerelease)) && '--freeze' || '' }}
@@ -305,7 +308,7 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'step-plan-core-package'
           New-Item -ItemType Directory -Path $out -Force | Out-Null
           $exe = Join-Path $out 'cli-proxy-api.exe'
-          $coreVersion = 'v8.1.11-test.step-plan-native.20261202.2'
+          $coreVersion = 'v8.1.12-test.step-plan-native.20261202.3'
           Push-Location $core
           try {
             go test -run 'TestStepPlan' ./internal/auth/stepplan ./internal/runtime/executor
@@ -318,7 +321,7 @@ jobs:
           if ($reported -notlike "*$coreVersion*") { throw "Unexpected test core version: $reported" }
           Write-Host $reported
           New-Item -ItemType Directory -Path cpa-core -Force | Out-Null
-          $asset = 'CLIProxyAPI_8.1.11_windows_amd64.zip'
+          $asset = 'CLIProxyAPI_8.1.12-test.step-plan-native.20261202.3_windows_amd64.zip'
           Compress-Archive -Path (Join-Path $out '*') -DestinationPath (Join-Path 'cpa-core' $asset) -Force
           $hash = (Get-FileHash -LiteralPath (Join-Path 'cpa-core' $asset) -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $asset" | Set-Content -LiteralPath 'cpa-core/checksums.txt' -Encoding ascii
