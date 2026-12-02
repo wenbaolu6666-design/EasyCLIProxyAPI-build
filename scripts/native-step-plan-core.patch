@@ -70,9 +70,15 @@ diff --git a/internal/api/handlers/management/auth_files_v8.go b/internal/api/ha
 index b9943a5..beb0c5f 100644
 --- a/internal/api/handlers/management/auth_files_v8.go
 +++ b/internal/api/handlers/management/auth_files_v8.go
-@@ -413,0 +414,2 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
+@@ -411,6 +411,8 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
+ 		h.requestAntigravityToken(c, true)
+ 	case "kimi":
+ 		h.RequestKimiToken(c)
 +	case "step-plan":
 +		h.RequestStepPlanToken(c)
+ 	case "kimi-ai":
+ 		h.RequestKimiAIToken(c)
+ 	case "xai":
 diff --git a/internal/auth/stepplan/catalog.go b/internal/auth/stepplan/catalog.go
 new file mode 100644
 index 0000000..9cd4986
@@ -416,9 +422,15 @@ diff --git a/internal/registry/model_definitions.go b/internal/registry/model_de
 index a75c15b..e7371f8 100644
 --- a/internal/registry/model_definitions.go
 +++ b/internal/registry/model_definitions.go
-@@ -473,0 +474,2 @@ func staticModelDefinitionsByChannel(channel string) []*ModelInfo {
+@@ -471,6 +471,8 @@ func staticModelDefinitionsByChannel(channel string) []*ModelInfo {
+ 		return WithCodexBuiltins(data.CodexPro)
+ 	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
+ 		return data.Kimi
 +	case "step-plan":
 +		return GetStepPlanModels()
+ 	case "antigravity":
+ 		return data.Antigravity
+ 	case "xai", "x-ai", "grok":
 diff --git a/internal/registry/step_plan_models.go b/internal/registry/step_plan_models.go
 new file mode 100644
 index 0000000..3ad536e
@@ -473,13 +485,25 @@ diff --git a/internal/runtime/executor/openai_compat_executor.go b/internal/runt
 index bce65d7..1945b92 100644
 --- a/internal/runtime/executor/openai_compat_executor.go
 +++ b/internal/runtime/executor/openai_compat_executor.go
-@@ -21,0 +22 @@ import (
+@@ -19,6 +19,7 @@ import (
+ 	"github.com/MoeForge/moego/json"
+ 	"github.com/MoeForge/moego/ojson"
+ 	"github.com/google/uuid"
 +	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/stepplan"
-@@ -1253,0 +1255,4 @@ func (e *OpenAICompatExecutor) resolveCredentials(auth *cliproxyauth.Auth) (base
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+@@ -1251,6 +1252,10 @@ func (e *OpenAICompatExecutor) resolveCredentials(auth *cliproxyauth.Auth) (base
+ 	if auth == nil {
+ 		return "", ""
+ 	}
 +	if e.provider == stepplan.Provider && auth.Provider == stepplan.Provider {
 +		token, _ := auth.Metadata["access_token"].(string)
 +		return stepplan.BaseURL, strings.TrimSpace(token)
 +	}
+ 	if auth.Attributes != nil {
+ 		baseURL = strings.TrimSpace(auth.Attributes["base_url"])
+ 		apiKey = strings.TrimSpace(auth.Attributes["api_key"])
 diff --git a/internal/runtime/executor/step_plan_test.go b/internal/runtime/executor/step_plan_test.go
 new file mode 100644
 index 0000000..43a891b
@@ -515,25 +539,46 @@ diff --git a/sdk/cliproxy/service.go b/sdk/cliproxy/service.go
 index b7829b4..c112cfb 100644
 --- a/sdk/cliproxy/service.go
 +++ b/sdk/cliproxy/service.go
-@@ -119 +119,2 @@ type Service struct {
+@@ -116,7 +116,8 @@ type Service struct {
+ 	coreManager *coreauth.Manager
+ 
+ 	// copilotCatalogs owns provider-local discovery; protected by cfgMu.
 -	copilotCatalogs *copilotCatalogRefresher
 +	copilotCatalogs  *copilotCatalogRefresher
 +	stepPlanCatalogs stepPlanCatalogs
+ 
+ 	// cooldownStateStore persists runtime cooldown state when enabled.
+ 	cooldownStateStore coreauth.CooldownStateStore
 diff --git a/sdk/cliproxy/service_executors.go b/sdk/cliproxy/service_executors.go
 index e2a5af9..a9aa759 100644
 --- a/sdk/cliproxy/service_executors.go
 +++ b/sdk/cliproxy/service_executors.go
-@@ -409,0 +410,2 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
+@@ -407,6 +407,8 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
+ 		s.registerExecutor(executor.NewClaudeExecutor(cfg))
+ 	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
+ 		s.registerExecutor(executor.NewKimiExecutor(cfg))
 +	case "step-plan":
 +		s.registerExecutor(executor.NewOpenAICompatExecutor("step-plan", cfg))
+ 	case "xai":
+ 		if !forceReplace {
+ 			existingExecutor, hasExecutor := s.ownedExecutor("xai")
 diff --git a/sdk/cliproxy/service_models.go b/sdk/cliproxy/service_models.go
 index 2e890d8..2331a5a 100644
 --- a/sdk/cliproxy/service_models.go
 +++ b/sdk/cliproxy/service_models.go
-@@ -183,0 +184,2 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
+@@ -181,6 +181,8 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
+ 		}
+ 	case "kimi", "kimi-ai", "kimi.ai", "kimi.com":
+ 		models = registry.GetKimiModels()
 +	case "step-plan":
 +		models = s.stepPlanModels(ctx, cfg, a)
-@@ -365 +367,6 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
+ 	case "xai":
+ 		models = registry.GetXAIModels()
+ 		if entry := resolveConfigXAIKeyForConfig(cfg, a); entry != nil {
+@@ -362,7 +364,12 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
+ 	models = appendDistinctModels(models, applyExcludedModels(staticModels, excluded))
+ 	if len(models) > 0 {
+ 		models = applyOAuthSettingsForAuth(cfg, provider, authKind, models)
 -		published = s.registerResolvedModelsForAuthFenced(a, fence, key, applyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix))
 +		forcePrefix := cfg != nil && cfg.ForceModelPrefix || provider == "step-plan"
 +		models = applyModelPrefixes(models, a.Prefix, forcePrefix)
@@ -541,12 +586,15 @@ index 2e890d8..2331a5a 100644
 +			models = applyExcludedModels(models, excluded)
 +		}
 +		published = s.registerResolvedModelsForAuthFenced(a, fence, key, models)
+ 		if strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
+ 			s.asyncProbeAntigravityCapabilities(ctx, a, key)
+ 		}
 diff --git a/sdk/cliproxy/step_plan_models.go b/sdk/cliproxy/step_plan_models.go
 new file mode 100644
-index 0000000..52640b6
+index 0000000..55521da
 --- /dev/null
 +++ b/sdk/cliproxy/step_plan_models.go
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,96 @@
 +package cliproxy
 +
 +import (
@@ -595,22 +643,10 @@ index 0000000..52640b6
 +
 +	client := helps.NewProxyAwareHTTPClient(ctx, cfg, auth, 4*time.Second)
 +	discovered, err := stepplan.FetchChatModels(ctx, client, key)
-+	expires := now.Add(5 * time.Minute)
-+	var models []*ModelInfo
-+	switch {
-+	case err == nil:
-+		catalog := make([]registry.StepPlanModel, 0, len(discovered))
-+		for _, model := range discovered {
-+			catalog = append(catalog, registry.StepPlanModel{
-+				ID: model.ID, Context: model.Context, MaxOutput: model.MaxOutput,
-+				Vision: model.Vision, Efforts: model.Efforts,
-+			})
-+		}
-+		models = registry.BuildStepPlanModels(catalog)
-+	case found:
-+		models, expires = previous.models, now.Add(30*time.Second)
-+	default:
-+		models, expires = registry.GetStepPlanModels(), now.Add(30*time.Second)
++	models, refreshed := stepPlanModelsFromDiscovery(discovered, err, previous.models, found)
++	expires := now.Add(30 * time.Second)
++	if refreshed {
++		expires = now.Add(5 * time.Minute)
 +	}
 +	cache.mu.Lock()
 +	if cache.byCredential == nil {
@@ -622,6 +658,29 @@ index 0000000..52640b6
 +	cache.byCredential[cacheKey] = stepPlanCatalog{models: models, expires: expires}
 +	cache.mu.Unlock()
 +	return cloneStepPlanModels(models)
++}
++
++func stepPlanModelsFromDiscovery(
++	discovered []stepplan.Model,
++	discoveryErr error,
++	previous []*ModelInfo,
++	found bool,
++) ([]*ModelInfo, bool) {
++	switch {
++	case discoveryErr == nil && len(discovered) > 0:
++		catalog := make([]registry.StepPlanModel, 0, len(discovered))
++		for _, model := range discovered {
++			catalog = append(catalog, registry.StepPlanModel{
++				ID: model.ID, Context: model.Context, MaxOutput: model.MaxOutput,
++				Vision: model.Vision, Efforts: model.Efforts,
++			})
++		}
++		return registry.BuildStepPlanModels(catalog), true
++	case found && len(previous) > 0:
++		return previous, false
++	default:
++		return registry.GetStepPlanModels(), false
++	}
 +}
 +
 +func cloneStepPlanModels(models []*ModelInfo) []*ModelInfo {
