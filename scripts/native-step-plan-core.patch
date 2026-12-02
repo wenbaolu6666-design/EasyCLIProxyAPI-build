@@ -1,0 +1,384 @@
+diff --git a/internal/api/handlers/management/auth_files_step_plan.go b/internal/api/handlers/management/auth_files_step_plan.go
+new file mode 100644
+index 0000000..3356c2f
+--- /dev/null
++++ b/internal/api/handlers/management/auth_files_step_plan.go
+@@ -0,0 +1,62 @@
++package management
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"net/http"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/stepplan"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++func (h *Handler) RequestStepPlanToken(c *gin.Context) {
++	sessionProxy := oauthSessionProxyURLFromContext(c)
++	oauth := stepplan.New(h.oauthConfigWithProxy(sessionProxy))
++	login, err := oauth.Start(c.Request.Context())
++	if err != nil {
++		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
++		return
++	}
++
++	var random [24]byte
++	if _, err := rand.Read(random[:]); err != nil {
++		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start the Step Plan session"})
++		return
++	}
++	state := stepplan.Provider + "-" + hex.EncodeToString(random[:])
++	RegisterOAuthSessionWithProxy(state, stepplan.Provider, sessionProxy)
++	response := gin.H{
++		"status": "ok", "state": state, "url": login.URL, "flow": "device",
++		"expires_in": max(1, int(time.Until(login.ExpiresAt).Seconds())),
++	}
++	bindOAuthSessionTarget(c, state, response)
++	ctx := PopulateAuthContext(context.Background(), c)
++	go func() {
++		pollCtx, cancel := context.WithCancel(ctx)
++		defer cancel()
++		go watchOAuthSessionCancel(pollCtx, cancel, state, stepplan.Provider)
++
++		credential, err := oauth.Wait(pollCtx, login)
++		if !IsOAuthSessionPending(state, stepplan.Provider) {
++			return
++		}
++		if err != nil {
++			SetOAuthSessionError(state, err.Error())
++			return
++		}
++		fileName := stepplan.Provider + "-" + credential.AccountID + ".json"
++		record := &coreauth.Auth{
++			ID: fileName, FileName: fileName, Provider: stepplan.Provider,
++			Prefix: stepplan.Provider, Label: "Step Plan",
++			Metadata: map[string]any{
++				"type": stepplan.Provider, "prefix": stepplan.Provider,
++				"account_id": credential.AccountID, "access_token": credential.Key,
++			},
++		}
++		_, _ = h.commitAndCompleteBuiltinOAuthSession(ctx, state, stepplan.Provider, sessionProxy, record, "Failed to save Step Plan credentials", false)
++	}()
++	c.JSON(http.StatusOK, response)
++}
+diff --git a/internal/api/handlers/management/auth_files_v8.go b/internal/api/handlers/management/auth_files_v8.go
+index b9943a5..beb0c5f 100644
+--- a/internal/api/handlers/management/auth_files_v8.go
++++ b/internal/api/handlers/management/auth_files_v8.go
+@@ -413,0 +414,2 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
++	case "step-plan":
++		h.RequestStepPlanToken(c)
+diff --git a/internal/auth/stepplan/oauth.go b/internal/auth/stepplan/oauth.go
+new file mode 100644
+index 0000000..3216b93
+--- /dev/null
++++ b/internal/auth/stepplan/oauth.go
+@@ -0,0 +1,168 @@
++package stepplan
++
++import (
++	"context"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"regexp"
++	"runtime"
++	"strings"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
++)
++
++const (
++	Provider         = "step-plan"
++	BaseURL          = "https://api.stepfun.com/step_plan/v1"
++	authURL          = "https://platform.stepfun.com"
++	loginPath        = "/api/stdhttp/v1/cli-login"
++	maxResponseBytes = 64 << 10
++)
++
++var flowIDPattern = regexp.MustCompile("^[A-Za-z0-9._-]{1,128}$")
++
++type OAuth struct {
++	origin string
++	client *http.Client
++}
++
++type Login struct {
++	URL       string
++	ExpiresAt time.Time
++	flowID    string
++	proof     string
++	interval  time.Duration
++}
++
++type Credential struct {
++	Key       string
++	AccountID string
++}
++
++func New(cfg *config.Config) *OAuth {
++	client := &http.Client{
++		Timeout:       15 * time.Second,
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}
++	if cfg != nil {
++		client = util.SetProxy(&cfg.SDKConfig, client)
++	}
++	return &OAuth{origin: authURL, client: client}
++}
++
++func (o *OAuth) Start(ctx context.Context) (Login, error) {
++	var random [32]byte
++	if _, err := rand.Read(random[:]); err != nil {
++		return Login{}, err
++	}
++	proof := hex.EncodeToString(random[:])
++	os, arch := runtime.GOOS, runtime.GOARCH
++	if os == "windows" {
++		os = "win32"
++	}
++	if arch == "amd64" {
++		arch = "x64"
++	}
++	body, err := json.Marshal(map[string]any{
++		"profile": "step_plan", "origin": o.origin,
++		"client": map[string]string{"name": "cli-proxy-api", "version": "8.1.11", "platform": os + "-" + arch},
++	})
++	if err != nil {
++		return Login{}, err
++	}
++	var reply struct {
++		FlowID       string `json:"flow_id"`
++		PollInterval int64  `json:"poll_interval_sec"`
++		ExpiresAt    int64  `json:"expires_at"`
++	}
++	if _, err := o.request(ctx, http.MethodPost, loginPath+"/init", proof, string(body), &reply); err != nil {
++		return Login{}, err
++	}
++	expires := time.Unix(reply.ExpiresAt, 0)
++	if !flowIDPattern.MatchString(reply.FlowID) || !expires.After(time.Now()) || reply.PollInterval <= 0 {
++		return Login{}, errors.New("Step Plan returned an invalid authorization session")
++	}
++	return Login{
++		URL:       o.origin + "/cli-login-remote?" + url.Values{"flow_id": {reply.FlowID}}.Encode(),
++		ExpiresAt: expires, flowID: reply.FlowID, proof: proof,
++		interval: time.Duration(min(reply.PollInterval, 60)) * time.Second,
++	}, nil
++}
++
++func (o *OAuth) Wait(ctx context.Context, login Login) (Credential, error) {
++	ctx, cancel := context.WithDeadline(ctx, login.ExpiresAt)
++	defer cancel()
++	for {
++		var reply struct {
++			State      string `json:"state"`
++			UID        string `json:"uid"`
++			Credential struct {
++				Key string `json:"api_key"`
++			} `json:"credential"`
++		}
++		status, err := o.request(ctx, http.MethodGet, loginPath+"/poll/"+url.PathEscape(login.flowID), login.proof, "", &reply)
++		delay := login.interval
++		switch {
++		case err != nil && status == http.StatusTooManyRequests:
++			delay = max(delay, 10*time.Second)
++		case err != nil && (status == http.StatusRequestTimeout || status >= 500):
++		case err != nil:
++			return Credential{}, err
++		case reply.State == "pending":
++		case reply.State == "ready":
++			key := strings.TrimSpace(reply.Credential.Key)
++			if key == "" || strings.ContainsAny(key, "\r\n") {
++				return Credential{}, errors.New("Step Plan did not issue an API credential")
++			}
++			identity := strings.TrimSpace(reply.UID)
++			if identity == "" {
++				identity = key
++			}
++			hash := sha256.Sum256([]byte(identity))
++			return Credential{Key: key, AccountID: hex.EncodeToString(hash[:12])}, nil
++		default:
++			return Credential{}, errors.New("Step Plan authorization was declined or is invalid")
++		}
++		timer := time.NewTimer(delay)
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++			return Credential{}, ctx.Err()
++		case <-timer.C:
++		}
++	}
++}
++
++func (o *OAuth) request(ctx context.Context, method, path, proof, body string, out any) (int, error) {
++	req, err := http.NewRequestWithContext(ctx, method, o.origin+path, strings.NewReader(body))
++	if err != nil {
++		return 0, err
++	}
++	req.Header.Set("Authorization", "Bearer "+proof)
++	req.Header.Set("Accept", "application/json")
++	if body != "" {
++		req.Header.Set("Content-Type", "application/json")
++	}
++	resp, err := o.client.Do(req)
++	if err != nil {
++		return 0, errors.New("Step Plan authorization service could not be reached")
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
++		return resp.StatusCode, fmt.Errorf("Step Plan authorization returned HTTP %d", resp.StatusCode)
++	}
++	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
++	if err != nil || len(b) > maxResponseBytes || json.Unmarshal(b, out) != nil {
++		return resp.StatusCode, errors.New("Step Plan returned an invalid authorization response")
++	}
++	return resp.StatusCode, nil
++}
+diff --git a/internal/auth/stepplan/oauth_test.go b/internal/auth/stepplan/oauth_test.go
+new file mode 100644
+index 0000000..f997d88
+--- /dev/null
++++ b/internal/auth/stepplan/oauth_test.go
+@@ -0,0 +1,49 @@
++package stepplan
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestStepPlanBrowserAuthorization(t *testing.T) {
++	proof := ""
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case loginPath + "/init":
++			proof = r.Header.Get("Authorization")
++			if len(proof) != 71 || !strings.HasPrefix(proof, "Bearer ") {
++				t.Error("missing login proof")
++			}
++			var req struct {
++				Profile string
++				Client  map[string]string
++			}
++			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Profile != "step_plan" || req.Client["name"] != "cli-proxy-api" {
++				t.Error("wrong authorization profile or client")
++			}
++			fmt.Fprintf(w, `{"flow_id":"auth-1","poll_interval_sec":2,"expires_at":%d}`, time.Now().Add(time.Minute).Unix())
++		case loginPath + "/poll/auth-1":
++			if r.Header.Get("Authorization") != proof {
++				t.Error("the poll request did not reuse the authorization proof")
++			}
++			fmt.Fprint(w, `{"state":"ready","uid":"owner","credential":{"api_key":"test-step-plan","login":{"access_token":"ignored"}}}`)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	defer server.Close()
++	client := &OAuth{origin: server.URL, client: server.Client()}
++	login, err := client.Start(t.Context())
++	if err != nil || login.URL != server.URL+"/cli-login-remote?flow_id=auth-1" {
++		t.Fatalf("invalid login result: %v", err)
++	}
++	credential, err := client.Wait(t.Context(), login)
++	if err != nil || credential.Key != "test-step-plan" || len(credential.AccountID) != 24 {
++		t.Fatalf("missing Step Plan credential: %v", err)
++	}
++}
+diff --git a/internal/registry/model_definitions.go b/internal/registry/model_definitions.go
+index a75c15b..e7371f8 100644
+--- a/internal/registry/model_definitions.go
++++ b/internal/registry/model_definitions.go
+@@ -473,0 +474,2 @@ func staticModelDefinitionsByChannel(channel string) []*ModelInfo {
++	case "step-plan":
++		return GetStepPlanModels()
+diff --git a/internal/registry/step_plan_models.go b/internal/registry/step_plan_models.go
+new file mode 100644
+index 0000000..93b5443
+--- /dev/null
++++ b/internal/registry/step_plan_models.go
+@@ -0,0 +1,11 @@
++package registry
++
++func GetStepPlanModels() []*ModelInfo {
++	return []*ModelInfo{{
++		ID: "step-5", Object: "model", OwnedBy: "stepfun", Type: "step-plan",
++		DisplayName: "Step 5 (Step Plan)", ContextLength: 1024000, MaxCompletionTokens: 64000,
++		SupportedInputModalities:  []string{"TEXT", "IMAGE", "VIDEO"},
++		SupportedOutputModalities: []string{"TEXT"},
++		Thinking:                  &ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}},
++	}}
++}
+diff --git a/internal/runtime/executor/openai_compat_executor.go b/internal/runtime/executor/openai_compat_executor.go
+index bce65d7..1945b92 100644
+--- a/internal/runtime/executor/openai_compat_executor.go
++++ b/internal/runtime/executor/openai_compat_executor.go
+@@ -21,0 +22 @@ import (
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/stepplan"
+@@ -1253,0 +1255,4 @@ func (e *OpenAICompatExecutor) resolveCredentials(auth *cliproxyauth.Auth) (base
++	if e.provider == stepplan.Provider && auth.Provider == stepplan.Provider {
++		token, _ := auth.Metadata["access_token"].(string)
++		return stepplan.BaseURL, strings.TrimSpace(token)
++	}
+diff --git a/internal/runtime/executor/step_plan_test.go b/internal/runtime/executor/step_plan_test.go
+new file mode 100644
+index 0000000..43a891b
+--- /dev/null
++++ b/internal/runtime/executor/step_plan_test.go
+@@ -0,0 +1,25 @@
++package executor
++
++import (
++	"testing"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/stepplan"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++func TestStepPlanCredentialUsesFixedInferenceHost(t *testing.T) {
++	e := NewOpenAICompatExecutor(stepplan.Provider, nil)
++	auth := &coreauth.Auth{
++		Provider:   stepplan.Provider,
++		Metadata:   map[string]any{"access_token": "test-step-plan"},
++		Attributes: map[string]string{"base_url": "https://example.invalid"},
++	}
++	host, key := e.resolveCredentials(auth)
++	if host != stepplan.BaseURL || key != "test-step-plan" {
++		t.Fatal("Step Plan credential resolved an incorrect bearer or endpoint")
++	}
++	_, key = NewOpenAICompatExecutor("other", nil).resolveCredentials(auth)
++	if key != "" {
++		t.Fatal("unrelated executor accessed the Step Plan token")
++	}
++}
+diff --git a/sdk/cliproxy/service_executors.go b/sdk/cliproxy/service_executors.go
+index e2a5af9..a9aa759 100644
+--- a/sdk/cliproxy/service_executors.go
++++ b/sdk/cliproxy/service_executors.go
+@@ -409,0 +410,2 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
++	case "step-plan":
++		s.registerExecutor(executor.NewOpenAICompatExecutor("step-plan", cfg))
+diff --git a/sdk/cliproxy/service_models.go b/sdk/cliproxy/service_models.go
+index 2e890d8..96f4f6b 100644
+--- a/sdk/cliproxy/service_models.go
++++ b/sdk/cliproxy/service_models.go
+@@ -183,0 +184,2 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
++	case "step-plan":
++		models = registry.GetStepPlanModels()
