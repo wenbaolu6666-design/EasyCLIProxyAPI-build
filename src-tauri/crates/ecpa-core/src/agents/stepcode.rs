@@ -93,6 +93,15 @@ fn setting<'a>(document: &'a Document, key: &str) -> Option<&'a str> {
     document.get(key)?.as_str()
 }
 
+fn stepcode_key_literal(key: &str) -> String {
+    let escaped = key.replace('$', "$$");
+    if escaped.starts_with('!') {
+        format!("${escaped}")
+    } else {
+        escaped
+    }
+}
+
 fn build_config(
     settings_text: Option<&str>,
     models_text: Option<&str>,
@@ -136,7 +145,7 @@ fn build_config(
     entry.insert("name".into(), json!(PROVIDER_NAME));
     entry.insert("baseUrl".into(), json!(base_url));
     entry.insert("api".into(), json!(API));
-    entry.insert("apiKey".into(), json!(api_key));
+    entry.insert("apiKey".into(), json!(stepcode_key_literal(api_key)));
     entry.insert("authHeader".into(), json!(true));
     let selected = Value::Object(selected);
     if let Some(index) = existing {
@@ -204,13 +213,14 @@ pub(crate) fn inspect_stepcode_config(
     let root = catalog(read_optional_text(&paths[1])?.as_deref())?;
     let model = setting(&config, DEFAULT_FIELDS[1]).filter(|model| !model.is_empty());
     let expected = format!("{}/v1", agent_effective_loopback_origin("stepcode", port));
+    let expected_key = stepcode_key_literal(api_key);
     let configured = setting(&config, DEFAULT_FIELDS[0]) == Some(MANAGED_AGENT_PROVIDER_ID)
         && model.is_some()
         && provider(&root)
             .filter(|value| managed_provider(value))
             .is_some_and(|value| {
                 value["baseUrl"].as_str() == Some(expected.as_str())
-                    && value["apiKey"].as_str() == Some(api_key)
+                    && value["apiKey"].as_str() == Some(expected_key.as_str())
                     && value["api"].as_str() == Some(API)
                     && value["authHeader"].as_bool() != Some(false)
                     && value["models"].as_array().is_some_and(|entries| {
@@ -362,6 +372,15 @@ mod tests {
             catalog(Some(&restored)).unwrap(),
             catalog(Some(models_text)).unwrap()
         );
+    }
+
+    #[test]
+    fn stepcode_writes_gateway_keys_as_literals() {
+        assert_eq!(
+            stepcode_key_literal("!literal-${TOKEN}"),
+            "$!literal-$${TOKEN}"
+        );
+        assert_eq!(stepcode_key_literal("literal-key"), "literal-key");
     }
 
     #[test]
