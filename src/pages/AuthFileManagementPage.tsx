@@ -54,6 +54,7 @@ import grokIcon from '../assets/icons/grok.svg';
 import devinIcon from '../assets/icons/devin.svg';
 import kimiIcon from '../assets/icons/kimi-light.svg';
 import metaIcon from '../assets/icons/meta.svg';
+import stepPlanIcon from '../assets/icons/step-plan.svg';
 import vertexIcon from '../assets/icons/vertex.svg';
 import {
   formatDate,
@@ -129,6 +130,7 @@ const providerIcons: Record<string, string> = {
   xai: grokIcon,
   devin: devinIcon,
   meta: metaIcon,
+  'step-plan': stepPlanIcon,
 };
 
 const providerName = (file: AuthFile) => {
@@ -139,6 +141,7 @@ const providerName = (file: AuthFile) => {
   if (value === 'devin') return 'Devin';
   if (value === 'copilot') return 'GitHub Copilot';
   if (value === 'meta') return 'Muse (Meta)';
+  if (value === 'step-plan') return 'Step Plan';
   return value ? value.charAt(0).toUpperCase() + value.slice(1) : translate(getCurrentLocale(), 'authFiles.unknownProvider');
 };
 
