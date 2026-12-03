@@ -126,7 +126,7 @@ jobs:
             fi
             version="${base_version}-preview.${preview_stamp}"
           elif [[ "$event_name" == "workflow_dispatch" && "$ref_name" == "WenPaul/test-stepcode-client-retest-20261203" && -z "$release_tag" ]]; then
-            version="$(node scripts/version.mjs "0.3.128-test.stepcode-client.20261203.1")"
+            version="$(node scripts/version.mjs "0.3.128-test.stepcode-client.20261203.2")"
             release_tag="v$version"
           elif [ -z "$release_tag" ]; then
             release_tag="v$source_version"
@@ -246,7 +246,7 @@ jobs:
       RUST_TARGET: ${{ matrix.rust_target || '' }}
       TAURI_RELEASE_DIR: ${{ matrix.rust_target && format('src-tauri/target/{0}/release', matrix.rust_target) || 'src-tauri/target/release' }}
       PACKAGE_RELEASE: ${{ inputs.preview || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_name == 'preview') }}
-      BUILD_WEBUI: ${{ needs.version.outputs.is_preview != 'true' }}
+      BUILD_WEBUI: ${{ needs.version.outputs.is_preview != 'true' && github.ref_name != 'WenPaul/test-stepcode-client-retest-20261203' }}
     steps:
       - uses: actions/checkout@v7
         with:
