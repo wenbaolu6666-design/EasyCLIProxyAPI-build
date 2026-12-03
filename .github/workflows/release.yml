@@ -126,7 +126,7 @@ jobs:
             fi
             version="${base_version}-preview.${preview_stamp}"
           elif [[ "$event_name" == "workflow_dispatch" && "$ref_name" == "WenPaul/test-stepcode-client-retest-20261203" && -z "$release_tag" ]]; then
-            version="$(node scripts/version.mjs "0.3.128-test.stepcode-client.20261203.2")"
+            version="$(node scripts/version.mjs "0.3.128-test.stepcode-client.20261203.3")"
             release_tag="v$version"
           elif [ -z "$release_tag" ]; then
             release_tag="v$source_version"
@@ -340,7 +340,7 @@ jobs:
           fi
           cargo build --manifest-path src-tauri/Cargo.toml -p ecpa-web --release "${target_args[@]}"
       - name: Upload Windows WebUI binary for local verification
-        if: github.ref_name == 'WenPaul/test-stepcode-client-retest-20261203' && matrix.os == 'windows'
+        if: env.BUILD_WEBUI == 'true' && github.ref_name == 'WenPaul/test-stepcode-client-retest-20261203' && matrix.os == 'windows'
         uses: actions/upload-artifact@v7
         with:
           name: stepcode-client-native-windows
