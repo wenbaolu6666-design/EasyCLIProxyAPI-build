@@ -1,0 +1,24 @@
+name: ZCode repair unit tests
+
+on:
+  push:
+    branches:
+      - WenPaul/test-zcode-repair-20261204
+
+jobs:
+  test-zcode:
+    name: Run ecpa-agents ZCode unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ubuntu-24.04-ecpa-agents-test
+          workspaces: src-tauri -> target
+          cache-workspace-crates: true
+      - name: Run ecpa-agents ZCode tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p ecpa-agents zcode -- --nocapture
