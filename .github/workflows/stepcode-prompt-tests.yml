@@ -1,0 +1,31 @@
+name: StepCode prompt unit tests
+
+on:
+  push:
+    branches:
+      - WenPaul/test-stepcode-prompt-20261206
+
+jobs:
+  test-stepcode-prompt:
+    name: Run StepCode and prompt proxy unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Linux GTK/WebKit headers for workspace crates
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ubuntu-24.04-amd64
+          workspaces: src-tauri -> target
+          cache-workspace-crates: true
+      - name: Run ecpa-agents stepcode tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p ecpa-agents stepcode -- --nocapture
+      - name: Run ecpa-agent-prompts tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p ecpa-agent-prompts -- --nocapture
