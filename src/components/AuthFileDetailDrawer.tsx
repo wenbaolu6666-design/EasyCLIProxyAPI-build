@@ -180,19 +180,34 @@ function QuotaWindowUsageCard({
 
   const prevSubtitle = previous
     ? formatWindowTimeRange(previous.fromMs, previous.toMs, locale)
-    : definition.cycleStartMs && definition.durationSeconds
-      ? formatWindowTimeRange(definition.cycleStartMs - definition.durationSeconds * 1000, definition.cycleStartMs, locale)
-      : '—';
-  const currSubtitle = definition.windowMode === 'fixed' && definition.cycleStartMs && definition.cycleEndMs
-    ? formatWindowTimeRange(definition.cycleStartMs, definition.cycleEndMs, locale)
-    : current
-      ? formatWindowTimeRange(current.fromMs, current.toMs, locale)
-      : '—';
+    : definition.windowMode === 'total'
+      ? formatWindowTimeRange(nowMs - 86_400_000, nowMs, locale)
+      : definition.cycleStartMs && definition.durationSeconds
+        ? formatWindowTimeRange(definition.cycleStartMs - definition.durationSeconds * 1000, definition.cycleStartMs, locale)
+        : '—';
+  const currSubtitle = definition.windowMode === 'total'
+    ? t('ui.credQuota.allRecordedTime')
+    : definition.windowMode === 'fixed' && definition.cycleStartMs && definition.cycleEndMs
+      ? formatWindowTimeRange(definition.cycleStartMs, definition.cycleEndMs, locale)
+      : current
+        ? formatWindowTimeRange(current.fromMs, current.toMs, locale)
+        : '—';
   const forecastSubtitle = forecast?.basis === 'quota'
     ? t('ui.credQuota.forecastBasisQuota')
     : forecast?.basis === 'previous'
       ? t('ui.credQuota.forecastBasisPrevious')
       : '—';
+  const prevColumnTitle = previousPeriod === 'recent_day' || definition.windowMode === 'total'
+    ? 'ui.credQuota.recentDayTitle'
+    : previousPeriod === 'previous_equal_range'
+      ? 'ui.credQuota.prevEqualRangeTitle'
+      : 'ui.credQuota.prevWindowTitle';
+  const currColumnTitle = definition.windowMode === 'total'
+    ? 'ui.credQuota.totalPoolUsedTitle'
+    : 'ui.credQuota.currWindowTitle';
+  const forecastColumnTitle = definition.windowMode === 'total'
+    ? 'ui.credQuota.totalPoolForecastTitle'
+    : 'ui.credQuota.forecastTitle';
 
   return (
     <article
@@ -243,13 +258,13 @@ function QuotaWindowUsageCard({
       {!isNonWindow ? (
         <div className="cred-quota-compare-grid">
           <WindowUsageColumn
-            title={t(previousPeriod === 'previous_equal_range' ? 'ui.credQuota.prevEqualRangeTitle' : 'ui.credQuota.prevWindowTitle')}
+            title={t(prevColumnTitle)}
             subtitle={prevSubtitle}
             metrics={previous}
             emptyLabel={t('ui.credQuota.windowEmpty')}
           />
           <WindowUsageColumn
-            title={t('ui.credQuota.currWindowTitle')}
+            title={t(currColumnTitle)}
             subtitle={currSubtitle}
             metrics={current}
             emptyLabel={t('ui.credQuota.windowEmpty')}
@@ -258,7 +273,7 @@ function QuotaWindowUsageCard({
             <div className="cred-quota-col-head">
               <strong>
                 <TrendingUp size={14} aria-hidden="true" />
-                {t('ui.credQuota.forecastTitle')}
+                {t(forecastColumnTitle)}
               </strong>
               <small>{forecastSubtitle}</small>
             </div>
@@ -416,7 +431,7 @@ export function AuthFileDetailDrawer({
       const existing = windowEntries.get(index) ?? initialWindows?.get(index);
       if (existing) return existing;
       return {
-        definition: inferQuotaWindowDefinition(row, index, quotaProvider, now),
+        definition: inferQuotaWindowDefinition(row, index, quotaProvider, now, quota.rows),
         current: null,
         previous: null,
         previousPeriod: null,

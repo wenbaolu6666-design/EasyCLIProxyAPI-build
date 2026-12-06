@@ -137,6 +137,14 @@ export type UsagePricing = {
   savedPrices: number;
 };
 
+export type UsageTierBreakdown = {
+  tier: string;
+  requests: number;
+  totalTokens: number;
+  estimatedCost: number;
+  pricedRequests: number;
+};
+
 export type UsagePriceRow = {
   model: string;
   requests: number;
@@ -147,6 +155,7 @@ export type UsagePriceRow = {
   totalTokens: number;
   estimatedCost: number;
   price: ModelPrice | null;
+  tierBreakdown?: UsageTierBreakdown[];
 };
 
 export type ModelPrice = {

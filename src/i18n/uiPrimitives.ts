@@ -1479,6 +1479,14 @@ const messages = {
     '前一等長區間',
     'Período equivalente anterior',
   ],
+  'credQuota.recentDayTitle': [
+    '近 24 小时用量',
+    'Last 24 Hours',
+    '直近 24 時間',
+    'За 24 часа',
+    '近 24 小時用量',
+    'Últimas 24 horas',
+  ],
   'credQuota.currWindowTitle': [
     '当前窗口已用',
     'Current Window Used',
@@ -1487,6 +1495,14 @@ const messages = {
     '目前視窗已用',
     'Usado na janela atual',
   ],
+  'credQuota.totalPoolUsedTitle': [
+    '当前池累计已用',
+    'Pool Total Used',
+    'プール累計使用量',
+    'Всего по пулу',
+    '目前池累計已用',
+    'Total usado no pool',
+  ],
   'credQuota.forecastTitle': [
     '当前窗口预测',
     'Window Forecast',
@@ -1494,6 +1510,22 @@ const messages = {
     'Прогноз окна',
     '目前視窗預測',
     'Previsão da janela',
+  ],
+  'credQuota.totalPoolForecastTitle': [
+    '总额容量预测',
+    'Pool Capacity Est.',
+    '総枠容量予測',
+    'Прогноз ёмкости',
+    '總額容量預測',
+    'Capacidade est. do pool',
+  ],
+  'credQuota.allRecordedTime': [
+    '历史累计记录',
+    'All recorded usage',
+    '全期間の記録',
+    'За всё время',
+    '歷史累計記錄',
+    'Todo o histórico',
   ],
   'credQuota.forecastBasisQuota': [
     '基于已用额度比例推算',

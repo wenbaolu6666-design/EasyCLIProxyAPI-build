@@ -9,15 +9,22 @@ import {
   type QuotaRow,
   type QuotaState,
 } from './quotaService';
-import { getUsageOverview, getUsagePricing, type UsageOverview } from './usage';
+import { getUsageOverview, getUsagePricing, type UsageOverview, type UsagePricing } from './usage';
 
 export type QuotaWindowKind = 'five_hour' | 'daily' | 'weekly' | 'monthly' | 'other';
-export type QuotaWindowMode = 'fixed' | 'rolling' | 'non_window';
+export type QuotaWindowMode = 'fixed' | 'rolling' | 'total' | 'non_window';
 export type QuotaWindowSemanticGroup = 'standard' | 'model' | 'other';
+export type QuotaWindowChannelRole = 'research' | 'campaign' | 'subscription';
+export type QuotaWindowPreviousPeriod = 'previous' | 'previous_equal_range' | 'recent_day';
 
 export type QuotaWindowModelScope =
   | { kind: 'all' }
-  | { kind: 'family'; family: string; label: string };
+  | { kind: 'family'; family: string; label: string }
+  | {
+      kind: 'channel';
+      role: QuotaWindowChannelRole;
+      untaggedDefaultRole: 'campaign' | 'subscription';
+    };
 
 export type QuotaWindowDefinition = {
   rowIndex: number;
@@ -64,7 +71,7 @@ export type QuotaWindowUsageEntry = {
   definition: QuotaWindowDefinition;
   current: WindowUsageMetrics | null;
   previous: WindowUsageMetrics | null;
-  previousPeriod: 'previous' | 'previous_equal_range' | null;
+  previousPeriod: QuotaWindowPreviousPeriod | null;
   forecast: WindowUsageForecast | null;
 };
 
@@ -204,9 +211,67 @@ function inferDurationAndKind(text: string): { kind: QuotaWindowKind; durationSe
   return { kind: 'other', durationSeconds: null };
 }
 
+const isResearchModelName = (modelName: string): boolean =>
+  /(?:^|[-_/:])research(?:\b|[-_])/i.test(modelName.trim());
+
+function detectRowChannelRole(row: QuotaRow): QuotaWindowChannelRole | null {
+  if (row.kind === 'cloud-credits') return null;
+  const hasProgress = (row.remainingPercent !== null && Number.isFinite(row.remainingPercent))
+    || Boolean(row.quotaAvailable);
+  if (!hasProgress) return null;
+  const text = `${row.groupLabel ?? ''} ${row.windowLabel ?? ''} ${row.label}`.trim();
+  if (!text) return null;
+  if (/\bresearch\b|科研|thesis/i.test(text)) return 'research';
+  if (/\bcampaign\b|\bgift\b|\bbonus\b|\bpromo(?:tion)?\b|活动|活動|赠送|贈送/i.test(text)) return 'campaign';
+  if (/\bsubscription\b|\bmonthly\b|\bplan\b|订阅|訂閱|套餐/i.test(text)) return 'subscription';
+  return null;
+}
+
+function inferChannelScope(
+  row: QuotaRow,
+  allRows?: readonly QuotaRow[],
+): QuotaWindowModelScope | null {
+  const role = detectRowChannelRole(row);
+  if (!role) return null;
+
+  const peerRows = allRows && allRows.length > 0 ? allRows : [row];
+  let hasResearch = false;
+  let hasCampaign = false;
+  let hasSubscription = false;
+  let campaignConsumed = false;
+
+  for (const peer of peerRows) {
+    const peerRole = detectRowChannelRole(peer);
+    if (peerRole === 'research') hasResearch = true;
+    if (peerRole === 'campaign') {
+      hasCampaign = true;
+      if (typeof peer.remainingPercent === 'number' && Number.isFinite(peer.remainingPercent) && peer.remainingPercent < 100) {
+        campaignConsumed = true;
+      }
+    }
+    if (peerRole === 'subscription') hasSubscription = true;
+  }
+
+  const needsChannelIsolation = role === 'research'
+    || hasResearch
+    || (hasCampaign && hasSubscription);
+  if (!needsChannelIsolation) return null;
+
+  const untaggedDefaultRole: 'campaign' | 'subscription' = hasCampaign && (campaignConsumed || !hasSubscription)
+    ? 'campaign'
+    : 'subscription';
+
+  return {
+    kind: 'channel',
+    role,
+    untaggedDefaultRole,
+  };
+}
+
 function inferModelScope(
   row: QuotaRow,
   provider: QuotaDisplayProvider | null,
+  allRows?: readonly QuotaRow[],
 ): QuotaWindowModelScope {
   const groupText = (row.groupLabel ?? '').trim();
   const fullText = `${groupText} ${row.label}`.toLowerCase();
@@ -225,11 +290,35 @@ function inferModelScope(
     if (/fable/i.test(fullText)) return { kind: 'family', family: 'fable', label: 'Fable' };
   }
 
+  const channelScope = inferChannelScope(row, allRows);
+  if (channelScope) return channelScope;
+
   return { kind: 'all' };
 }
 
-export function matchesModelScope(modelName: string, scope: QuotaWindowModelScope): boolean {
+export function matchesChannelScope(
+  modelName: string,
+  responseServiceTier: string,
+  scope: Extract<QuotaWindowModelScope, { kind: 'channel' }>,
+): boolean {
+  const normalizedTier = responseServiceTier.trim().toLowerCase();
+  const isResearch = normalizedTier === 'research' || isResearchModelName(modelName);
+  if (scope.role === 'research') return isResearch;
+  if (isResearch) return false;
+  if (normalizedTier === 'campaign') return scope.role === 'campaign';
+  if (normalizedTier === 'subscription') return scope.role === 'subscription';
+  return scope.role === scope.untaggedDefaultRole;
+}
+
+export function matchesModelScope(
+  modelName: string,
+  scope: QuotaWindowModelScope,
+  responseServiceTier = '',
+): boolean {
   if (scope.kind === 'all') return true;
+  if (scope.kind === 'channel') {
+    return matchesChannelScope(modelName, responseServiceTier, scope);
+  }
   const normalized = modelName.trim().toLowerCase();
   if (!normalized) return false;
   switch (scope.family) {
@@ -257,6 +346,7 @@ export function inferQuotaWindowDefinition(
   rowIndex: number,
   provider: QuotaDisplayProvider | null,
   nowMs = Date.now(),
+  allRows?: readonly QuotaRow[],
 ): QuotaWindowDefinition {
   const remainingPercent = row.remainingPercent !== null && Number.isFinite(row.remainingPercent)
     ? Math.max(0, Math.min(100, row.remainingPercent))
@@ -289,10 +379,37 @@ export function inferQuotaWindowDefinition(
   }
 
   const candidateText = row.windowLabel ? `${row.windowLabel} ${row.label}` : row.label;
+  const normalizedCandidate = candidateText.trim().toLowerCase();
+  const isExplicitNonWindow = includesAny(normalizedCandidate, NON_WINDOW_PHRASES);
   const { kind, durationSeconds } = inferDurationAndKind(candidateText);
-  const modelScope = inferModelScope(row, provider);
+  const modelScope = inferModelScope(row, provider, allRows);
 
   if (durationSeconds === null || durationSeconds <= 0) {
+    const isTotalQuotaPool = !isExplicitNonWindow && (remainingPercent !== null || Boolean(row.quotaAvailable));
+    if (isTotalQuotaPool) {
+      const semanticGroup: QuotaWindowSemanticGroup = modelScope.kind === 'family' ? 'model' : 'standard';
+      return {
+        rowIndex,
+        label: row.label,
+        windowTitle: row.windowLabel || row.label,
+        groupLabel: row.groupLabel,
+        groupDescription: row.groupDescription,
+        detail: row.detail,
+        kind: 'other',
+        semanticGroup,
+        windowMode: 'total',
+        durationSeconds: null,
+        cycleStartMs: null,
+        cycleEndMs: typeof row.resetAtMs === 'number' && Number.isFinite(row.resetAtMs) ? row.resetAtMs : nowMs,
+        resetAtMs: row.resetAtMs,
+        resetText: row.reset,
+        remainingPercent,
+        usedPercent,
+        quotaAvailable: row.quotaAvailable,
+        modelScope,
+      };
+    }
+
     return {
       rowIndex,
       label: row.label,
@@ -355,13 +472,24 @@ export function buildQuotaWindowRanges(
   nowMs = Date.now(),
 ): {
   current: { fromMs: number; toMs: number } | null;
-  previous: { period: 'previous' | 'previous_equal_range'; fromMs: number; toMs: number } | null;
+  previous: { period: QuotaWindowPreviousPeriod; fromMs: number; toMs: number } | null;
 } {
-  if (
-    definition.windowMode === 'non_window'
-    || definition.durationSeconds === null
-    || definition.durationSeconds <= 0
-  ) {
+  if (definition.windowMode === 'non_window') {
+    return { current: null, previous: null };
+  }
+
+  if (definition.windowMode === 'total') {
+    return {
+      current: { fromMs: 1_000, toMs: Math.max(nowMs, 2_000) },
+      previous: {
+        period: 'recent_day',
+        fromMs: Math.max(1_000, nowMs - DAY_SECONDS * 1000),
+        toMs: Math.max(nowMs, 2_000),
+      },
+    };
+  }
+
+  if (definition.durationSeconds === null || definition.durationSeconds <= 0) {
     return { current: null, previous: null };
   }
 
@@ -481,6 +609,9 @@ export function formatWindowTimeRange(
   if (!fromMs || !toMs || !Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) {
     return '—';
   }
+  if (fromMs <= DAY_SECONDS * 1000) {
+    return translate(locale as AppLocale, 'ui.credQuota.allRecordedTime');
+  }
   const formatter = new Intl.DateTimeFormat(locale, {
     month: '2-digit',
     day: '2-digit',
@@ -513,10 +644,12 @@ function runLimited<T>(task: () => Promise<T>): Promise<T> {
 type CacheEntry<T> = { expiresAt: number; promise: Promise<T> };
 const historyCache = new Map<string, CacheEntry<CredentialHistoryUsageSummary | null>>();
 const rangeCache = new Map<string, CacheEntry<WindowUsageMetrics | null>>();
+const pricingRangeCache = new Map<string, CacheEntry<UsagePricing | null>>();
 
 export function clearCredentialWindowUsageCache(): void {
   historyCache.clear();
   rangeCache.clear();
+  pricingRangeCache.clear();
 }
 
 function parseTimelineBounds(timeline: UsageOverview['timeline']): {
@@ -584,6 +717,45 @@ export function loadCredentialHistoryUsage(
   return promise;
 }
 
+function loadRangePricing(
+  authIndex: string,
+  bucketFrom: number,
+  bucketTo: number,
+  fromMs: number,
+  toMs: number,
+  force = false,
+): Promise<UsagePricing | null> {
+  const key = `${authIndex}::${bucketFrom}::${bucketTo}`;
+  const now = Date.now();
+  const cached = pricingRangeCache.get(key);
+  if (!force && cached && cached.expiresAt > now) return cached.promise;
+
+  const promise = runLimited(async (): Promise<UsagePricing | null> => {
+    try {
+      const start = new Date(fromMs).toISOString();
+      const end = new Date(toMs).toISOString();
+      const pricing = await getUsagePricing({ query: { upstream: `auth:${authIndex}`, start, end } });
+      return pricing && Array.isArray(pricing.rows) ? pricing : null;
+    } catch {
+      return null;
+    }
+  });
+
+  pricingRangeCache.set(key, { expiresAt: now + CACHE_TTL_MS, promise });
+  return promise;
+}
+
+function serializeModelScopeKey(scope: QuotaWindowModelScope): string {
+  switch (scope.kind) {
+    case 'all':
+      return 'all';
+    case 'family':
+      return `family:${scope.family}`;
+    case 'channel':
+      return `channel:${scope.role}:${scope.untaggedDefaultRole}`;
+  }
+}
+
 function queryWindowRangeUsage(
   authIndex: string,
   fromMs: number,
@@ -593,21 +765,17 @@ function queryWindowRangeUsage(
 ): Promise<WindowUsageMetrics | null> {
   const bucketFrom = Math.floor(fromMs / QUERY_BUCKET_MS) * QUERY_BUCKET_MS;
   const bucketTo = Math.ceil(toMs / QUERY_BUCKET_MS) * QUERY_BUCKET_MS;
-  const scopeKey = scope.kind === 'all' ? 'all' : `family:${scope.family}`;
+  const scopeKey = serializeModelScopeKey(scope);
   const cacheKey = `${authIndex}::${bucketFrom}::${bucketTo}::${scopeKey}`;
   const now = Date.now();
   const cached = rangeCache.get(cacheKey);
   if (!force && cached && cached.expiresAt > now) return cached.promise;
 
-  const promise = runLimited(async (): Promise<WindowUsageMetrics | null> => {
+  const promise = (async (): Promise<WindowUsageMetrics | null> => {
     try {
-      const start = new Date(fromMs).toISOString();
-      const end = new Date(toMs).toISOString();
-      const upstream = `auth:${authIndex}`;
-
       if (scope.kind === 'family') {
-        const pricing = await getUsagePricing({ query: { upstream, start, end } });
-        if (!pricing || !Array.isArray(pricing.rows)) return null;
+        const pricing = await loadRangePricing(authIndex, bucketFrom, bucketTo, fromMs, toMs, force);
+        if (!pricing) return null;
         const matchingRows = pricing.rows.filter((row) => matchesModelScope(row.model, scope));
         const totalRequests = matchingRows.reduce((sum, row) => sum + row.requests, 0);
         const totalTokens = matchingRows.reduce((sum, row) => sum + row.totalTokens, 0);
@@ -630,25 +798,70 @@ function queryWindowRangeUsage(
         };
       }
 
-      const overview = await getUsageOverview({ query: { upstream, start, end } });
-      if (!overview || typeof overview.totalRequests !== 'number') return null;
-      const completed = overview.successCount + overview.failureCount;
-      return {
-        fromMs,
-        toMs,
-        matched: overview.totalRequests > 0 || overview.totalTokens > 0 || overview.estimatedCost > 0,
-        totalRequests: overview.totalRequests,
-        successCount: overview.successCount,
-        failureCount: overview.failureCount,
-        totalTokens: overview.totalTokens,
-        estimatedCost: overview.estimatedCost,
-        pricedRequests: overview.pricedRequests,
-        successRate: completed > 0 ? overview.successRate : null,
-      };
+      if (scope.kind === 'channel') {
+        const pricing = await loadRangePricing(authIndex, bucketFrom, bucketTo, fromMs, toMs, force);
+        if (!pricing) return null;
+        let totalRequests = 0;
+        let totalTokens = 0;
+        let estimatedCost = 0;
+        let pricedRequests = 0;
+        for (const row of pricing.rows) {
+          if (row.requests <= 0 && row.totalTokens <= 0 && row.estimatedCost <= 0) continue;
+          const tiers = Array.isArray(row.tierBreakdown) && row.tierBreakdown.length > 0
+            ? row.tierBreakdown
+            : [{
+                tier: '',
+                requests: row.requests,
+                totalTokens: row.totalTokens,
+                estimatedCost: row.estimatedCost,
+                pricedRequests: row.price ? row.requests : 0,
+              }];
+          for (const tb of tiers) {
+            if (!matchesChannelScope(row.model, tb.tier, scope)) continue;
+            totalRequests += tb.requests;
+            totalTokens += tb.totalTokens;
+            estimatedCost += tb.estimatedCost;
+            pricedRequests += tb.pricedRequests;
+          }
+        }
+        return {
+          fromMs,
+          toMs,
+          matched: totalRequests > 0 || totalTokens > 0 || estimatedCost > 0,
+          totalRequests,
+          successCount: totalRequests,
+          failureCount: 0,
+          totalTokens,
+          estimatedCost,
+          pricedRequests,
+          successRate: totalRequests > 0 ? 100 : null,
+        };
+      }
+
+      return await runLimited(async (): Promise<WindowUsageMetrics | null> => {
+        const start = new Date(fromMs).toISOString();
+        const end = new Date(toMs).toISOString();
+        const upstream = `auth:${authIndex}`;
+        const overview = await getUsageOverview({ query: { upstream, start, end } });
+        if (!overview || typeof overview.totalRequests !== 'number') return null;
+        const completed = overview.successCount + overview.failureCount;
+        return {
+          fromMs,
+          toMs,
+          matched: overview.totalRequests > 0 || overview.totalTokens > 0 || overview.estimatedCost > 0,
+          totalRequests: overview.totalRequests,
+          successCount: overview.successCount,
+          failureCount: overview.failureCount,
+          totalTokens: overview.totalTokens,
+          estimatedCost: overview.estimatedCost,
+          pricedRequests: overview.pricedRequests,
+          successRate: completed > 0 ? overview.successRate : null,
+        };
+      });
     } catch {
       return null;
     }
-  });
+  })();
 
   rangeCache.set(cacheKey, { expiresAt: now + CACHE_TTL_MS, promise });
   return promise;
@@ -669,7 +882,7 @@ export async function loadCredentialQuotaWindowUsage(
 
   const entries = await Promise.all(
     quota.rows.map(async (row, index): Promise<[number, QuotaWindowUsageEntry]> => {
-      const definition = inferQuotaWindowDefinition(row, index, provider, nowMs);
+      const definition = inferQuotaWindowDefinition(row, index, provider, nowMs, quota.rows);
       if (!authIndex || definition.windowMode === 'non_window') {
         return [
           index,
@@ -684,7 +897,7 @@ export async function loadCredentialQuotaWindowUsage(
       }
 
       const ranges = buildQuotaWindowRanges(definition, nowMs);
-      const needPrevious = includePrevious || (definition.usedPercent ?? 0) <= 0;
+      const needPrevious = includePrevious || (definition.windowMode !== 'total' && (definition.usedPercent ?? 0) <= 0);
       const [current, previous] = await Promise.all([
         ranges.current
           ? queryWindowRangeUsage(authIndex, ranges.current.fromMs, ranges.current.toMs, definition.modelScope, force)
@@ -697,7 +910,7 @@ export async function loadCredentialQuotaWindowUsage(
       const forecast = estimateWindowUsage({
         usedPercent: definition.usedPercent,
         current,
-        previous,
+        previous: definition.windowMode === 'total' ? null : previous,
       });
 
       return [

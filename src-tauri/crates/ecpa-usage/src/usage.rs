@@ -468,6 +468,16 @@ pub(crate) struct UsagePricing {
     saved_prices: usize,
 }
 
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageTierBreakdown {
+    tier: String,
+    requests: u64,
+    total_tokens: u64,
+    estimated_cost: f64,
+    priced_requests: u64,
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UsagePriceRow {
@@ -480,6 +490,8 @@ struct UsagePriceRow {
     total_tokens: u64,
     estimated_cost: f64,
     price: Option<ModelPrice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tier_breakdown: Vec<UsageTierBreakdown>,
 }
 
 #[derive(Serialize)]
@@ -4602,6 +4614,8 @@ fn load_usage_pricing(connection: &Connection, query: &UsageQuery) -> Result<Usa
             .saturating_add(group.tokens.cache_creation);
         entry.total_tokens = entry.total_tokens.saturating_add(group.total_tokens);
 
+        let mut group_cost = 0.0;
+        let mut group_priced_requests = 0_u64;
         if let Some((model, price)) = resolve_model_price(&group.model, &group.alias, &prices) {
             let identity = format!(
                 "{} {} {}",
@@ -4619,6 +4633,29 @@ fn load_usage_pricing(connection: &Connection, query: &UsageQuery) -> Result<Usa
             entry.price = Some(enriched_model_price(model, &price));
             total_cost += cost;
             priced_requests = priced_requests.saturating_add(group.requests);
+            group_cost = cost;
+            group_priced_requests = group.requests;
+        }
+        let normalized_tier = group.response_service_tier.trim().to_ascii_lowercase();
+        if let Some(tier_entry) = entry
+            .tier_breakdown
+            .iter_mut()
+            .find(|item| item.tier == normalized_tier)
+        {
+            tier_entry.requests = tier_entry.requests.saturating_add(group.requests);
+            tier_entry.total_tokens = tier_entry.total_tokens.saturating_add(group.total_tokens);
+            tier_entry.estimated_cost += group_cost;
+            tier_entry.priced_requests = tier_entry
+                .priced_requests
+                .saturating_add(group_priced_requests);
+        } else {
+            entry.tier_breakdown.push(UsageTierBreakdown {
+                tier: normalized_tier,
+                requests: group.requests,
+                total_tokens: group.total_tokens,
+                estimated_cost: group_cost,
+                priced_requests: group_priced_requests,
+            });
         }
     }
     for price in prices.values() {
@@ -4629,7 +4666,13 @@ fn load_usage_pricing(connection: &Connection, query: &UsageQuery) -> Result<Usa
                 ..UsagePriceRow::default()
             });
     }
-    let mut rows = rows.into_values().collect::<Vec<_>>();
+    let mut rows = rows
+        .into_values()
+        .map(|mut row| {
+            row.tier_breakdown.sort_by(|a, b| a.tier.cmp(&b.tier));
+            row
+        })
+        .collect::<Vec<_>>();
     rows.sort_by(|left, right| {
         left.price
             .is_some()

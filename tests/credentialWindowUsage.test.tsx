@@ -1,17 +1,21 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { AuthFileDetailDrawer } from '../src/components/AuthFileDetailDrawer';
 import { AuthFileQuotaPanel } from '../src/components/AuthFileQuotaPanel';
 import { AuthFileUsageSummary } from '../src/components/AuthFileUsageSummary';
 import { I18nProvider } from '../src/i18n';
 import { QuotaCard } from '../src/pages/QuotaPage';
+import * as usageService from '../src/services/usage';
 import {
   buildQuotaWindowRanges,
+  clearCredentialWindowUsageCache,
   DAY_SECONDS,
   estimateWindowUsage,
   FIVE_HOUR_SECONDS,
   formatCompactUsageCount,
   formatInlineWindowUsage,
   inferQuotaWindowDefinition,
+  loadCredentialQuotaWindowUsage,
   matchesModelScope,
   MONTH_SECONDS,
   WEEK_SECONDS,
@@ -254,5 +258,125 @@ describe('credential window quota usage & forecast', () => {
     expect(html).toContain('$22.45');
     expect(formatCompactUsageCount(1_250_000)).toBe('1.3M');
     expect(formatInlineWindowUsage({ cost: 2.2, tokens: 52_700_000, requests: 12 })).toBe('$2.20 / 52.7M');
+  });
+
+  it('isolates campaign, subscription, and research usage on single-card multi-pool credentials while preserving all three detail cards', async () => {
+    clearCredentialWindowUsageCache();
+    const rows = [
+      { label: '活动额度（7天）', remainingPercent: 99, resetAtMs: fixedNowMs + 14_400_000 },
+      { label: '月度订阅额度', remainingPercent: 67, resetAtMs: fixedNowMs + 12 * DAY_SECONDS * 1000 },
+      { label: '科研专属额度', remainingPercent: 99 },
+      { label: '开放平台现金余额', remainingPercent: null, detail: '¥99.87' },
+    ];
+
+    const defs = rows.map((row, idx) => inferQuotaWindowDefinition(row, idx, 'plugin', fixedNowMs, rows));
+    expect(defs[0].windowMode).toBe('fixed');
+    expect(defs[0].semanticGroup).toBe('standard');
+    expect(defs[0].modelScope).toEqual({ kind: 'channel', role: 'campaign', untaggedDefaultRole: 'campaign' });
+
+    expect(defs[1].windowMode).toBe('fixed');
+    expect(defs[1].semanticGroup).toBe('standard');
+    expect(defs[1].modelScope).toEqual({ kind: 'channel', role: 'subscription', untaggedDefaultRole: 'campaign' });
+
+    expect(defs[2].windowMode).toBe('total');
+    expect(defs[2].semanticGroup).toBe('standard');
+    expect(defs[2].modelScope).toEqual({ kind: 'channel', role: 'research', untaggedDefaultRole: 'campaign' });
+
+    expect(defs[3].windowMode).toBe('non_window');
+    expect(defs[3].semanticGroup).toBe('other');
+
+    const pricingSpy = spyOn(usageService, 'getUsagePricing').mockResolvedValue({
+      totalCost: 2.15,
+      totalRequests: 17,
+      pricedRequests: 17,
+      savedPrices: 2,
+      rows: [
+        {
+          model: 'step-plan/step-5',
+          requests: 11,
+          inputTokens: 150_000,
+          outputTokens: 156_000,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          totalTokens: 306_000,
+          estimatedCost: 1.5,
+          price: null,
+          tierBreakdown: [
+            { tier: '', requests: 4, totalTokens: 100_000, estimatedCost: 0.5, pricedRequests: 4 },
+            { tier: 'campaign', requests: 5, totalTokens: 150_000, estimatedCost: 0.75, pricedRequests: 5 },
+            { tier: 'subscription', requests: 2, totalTokens: 56_000, estimatedCost: 0.25, pricedRequests: 2 },
+          ],
+        },
+        {
+          model: 'step-plan/step-5-research',
+          requests: 6,
+          inputTokens: 104_000,
+          outputTokens: 140_000,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          totalTokens: 244_000,
+          estimatedCost: 0.65,
+          price: null,
+          tierBreakdown: [
+            { tier: 'research', requests: 6, totalTokens: 244_000, estimatedCost: 0.65, pricedRequests: 6 },
+          ],
+        },
+      ],
+    });
+
+    try {
+      const usageMap = await loadCredentialQuotaWindowUsage(
+        { name: 'step-plan.json', provider: 'step-plan-oauth', supports_quota: true, auth_index: 'eb47f86e8cfafe83' },
+        { status: 'success', rows },
+        { includePrevious: true, force: true, nowMs: fixedNowMs },
+      );
+
+      // Campaign gets explicit 'campaign' (150K) + legacy untagged '' (100K) = 250K, zero research leakage
+      expect(usageMap.get(0)?.current?.totalTokens).toBe(250_000);
+      expect(usageMap.get(0)?.current?.estimatedCost).toBeCloseTo(1.25, 5);
+
+      // Subscription gets ONLY explicit 'subscription' (56K), zero campaign or research leakage
+      expect(usageMap.get(1)?.current?.totalTokens).toBe(56_000);
+      expect(usageMap.get(1)?.current?.estimatedCost).toBeCloseTo(0.25, 5);
+
+      // Research gets ONLY 'step-5-research' (244K), and has total-pool forecast
+      expect(usageMap.get(2)?.current?.totalTokens).toBe(244_000);
+      expect(usageMap.get(2)?.current?.estimatedCost).toBeCloseTo(0.65, 5);
+      expect(usageMap.get(2)?.previousPeriod).toBe('recent_day');
+      expect(usageMap.get(2)?.forecast?.tokens).toBe(24_400_000);
+
+      // Informational summary row stays non_window without usage stats
+      expect(usageMap.get(3)?.current).toBeNull();
+
+      // Render AuthFileDetailDrawer to verify all 3 big comparison cards appear
+      const drawerHtml = renderToStaticMarkup(
+        <I18nProvider>
+          <AuthFileDetailDrawer
+            id="test-step-drawer"
+            file={{ name: 'step-plan.json', provider: 'step-plan-oauth', supports_quota: true, auth_index: 'eb47f86e8cfafe83' }}
+            providerLabel="Step Plan"
+            iconNode={null}
+            quota={{ status: 'success', rows }}
+            initialTab="quota"
+            initialWindows={usageMap}
+            receivedAtMs={fixedNowMs}
+            busy={false}
+            copied={false}
+            needsSignIn={false}
+            signingIn={false}
+            canSignIn={false}
+            resettingCooldown={false}
+            onClose={() => {}}
+            onRefreshQuota={() => {}}
+            onCopy={() => {}}
+          />
+        </I18nProvider>,
+      );
+      const compareGrids = drawerHtml.match(/cred-quota-compare-grid/g) ?? [];
+      expect(compareGrids.length).toBe(3);
+    } finally {
+      pricingSpy.mockRestore();
+      clearCredentialWindowUsageCache();
+    }
   });
 });
