@@ -1,7 +1,91 @@
 use super::*;
+use crate::repair::{create_repair_backup, normalize_workspace_path, prune_repair_backups};
+use crate::rollout::encode_rollout_bytes;
+use rusqlite::OptionalExtension;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct TestCodexHome {
+    pub root: PathBuf,
+    extra_files: Vec<PathBuf>,
+}
+
+impl TestCodexHome {
+    pub(crate) fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "easy-cli-proxy-codex-sessions-{name}-{}-{}",
+            std::process::id(),
+            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        Self { root, extra_files: Vec::new() }
+    }
+
+    pub(crate) fn dyn_id() -> String {
+        format!("019f1234-abcd-7000-8000-{:012x}", TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn path(&self, rel: &str) -> PathBuf { self.root.join(rel) }
+
+    pub(crate) fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
+        fs::write(&p, data).unwrap();
+        p
+    }
+
+    pub(crate) fn write_outside(&mut self, suffix: &str, data: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.root.with_extension(suffix);
+        fs::write(&p, data).unwrap();
+        self.extra_files.push(p.clone());
+        p
+    }
+
+    pub(crate) fn exec(&self, db_rel: &str, sql: &str) -> PathBuf {
+        let p = self.root.join(db_rel);
+        if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
+        Connection::open(&p).unwrap().execute_batch(sql).unwrap();
+        p
+    }
+
+    pub(crate) fn exec_params(&self, db_rel: &str, sql: &str, params: impl rusqlite::Params) {
+        let p = self.root.join(db_rel);
+        if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
+        Connection::open(&p).unwrap().execute(sql, params).unwrap();
+    }
+
+    pub(crate) fn query<T>(&self, db_rel: &str, sql: &str, params: impl rusqlite::Params, f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>) -> T {
+        Connection::open(self.root.join(db_rel)).unwrap().query_row(sql, params, f).unwrap()
+    }
+
+    pub(crate) fn query_opt<T>(&self, db_rel: &str, sql: &str, params: impl rusqlite::Params, f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>) -> Option<T> {
+        Connection::open(self.root.join(db_rel)).unwrap().query_row(sql, params, f).optional().unwrap()
+    }
+
+    pub(crate) fn count(&self, db_rel: &str, table: &str) -> i64 {
+        self.query(db_rel, &format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+    }
+
+    fn seed_threads_db(&self, rollout: &Path) -> PathBuf {
+        let db = self.exec(
+            "state_5.sqlite",
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, cwd TEXT, model_provider TEXT, archived INTEGER, has_user_event INTEGER, updated_at_ms INTEGER);\n\
+             CREATE TABLE thread_dynamic_tools (thread_id TEXT, name TEXT);\n\
+             CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);\n\
+             INSERT INTO thread_dynamic_tools VALUES ('thread-1', 'tool');",
+        );
+        self.exec_params("state_5.sqlite", "INSERT INTO threads VALUES ('thread-1', ?1, 'First', 'C:/old', 'openai', 0, 0, 200)", [rollout.to_string_lossy().as_ref()]);
+        db
+    }
+}
+
+impl Drop for TestCodexHome {
+    fn drop(&mut self) {
+        for f in &self.extra_files { let _ = fs::remove_file(f); }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
 
 #[cfg(target_os = "windows")]
 #[test]
@@ -10,803 +94,804 @@ fn windows_tasklist_parser_accepts_csv_rows_and_ignores_status_messages() {
     assert_eq!(parse_windows_tasklist_process_ids(output), vec![1234, 5678]);
 }
 
-pub(super) fn test_root(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "easy-cli-proxy-codex-sessions-{name}-{}-{}",
-        std::process::id(),
-        TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&path).unwrap();
-    path
-}
-
-fn create_threads_db(path: &Path, rollout: &Path) {
-    let connection = Connection::open(path).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, cwd TEXT, model_provider TEXT, archived INTEGER, has_user_event INTEGER, updated_at_ms INTEGER);\n\
-                 CREATE TABLE thread_dynamic_tools (thread_id TEXT, name TEXT);\n\
-                 CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);",
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO threads VALUES ('thread-1', ?1, 'First', 'C:/old', 'openai', 0, 0, 200)",
-            [rollout.to_string_lossy().as_ref()],
-        )
-        .unwrap();
-    connection
-        .execute(
-            "INSERT INTO thread_dynamic_tools VALUES ('thread-1', 'tool')",
-            [],
-        )
-        .unwrap();
-}
-
 #[test]
 fn list_merges_threads_and_automation_rows_in_update_order() {
-    let root = test_root("list");
-    let sqlite = root.join("sqlite");
-    fs::create_dir_all(&sqlite).unwrap();
-    let rollout = root.join("sessions/rollout.jsonl");
-    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-    fs::write(&rollout, "{}\n").unwrap();
-    create_threads_db(&root.join("state_5.sqlite"), &rollout);
-    let automation = Connection::open(sqlite.join("codex-dev.db")).unwrap();
-    automation
-        .execute_batch(
-            "CREATE TABLE automation_runs (thread_id TEXT PRIMARY KEY, status TEXT, thread_title TEXT, source_cwd TEXT, updated_at INTEGER);\n\
-                 INSERT INTO automation_runs VALUES ('thread-1', 'running', 'First new', 'C:/newer', 4);\n\
-                 INSERT INTO automation_runs VALUES ('thread-2', 'archived', 'Second', 'C:/new', 3);",
-        )
-        .unwrap();
-    drop(automation);
+    let h = TestCodexHome::new("list");
+    let rollout = h.write("sessions/rollout.jsonl", "{}\n");
+    h.seed_threads_db(&rollout);
+    h.exec("sqlite/codex-dev.db", "CREATE TABLE automation_runs (thread_id TEXT PRIMARY KEY, status TEXT, thread_title TEXT, source_cwd TEXT, updated_at INTEGER);\nINSERT INTO automation_runs VALUES ('thread-1', 'running', 'First new', 'C:/newer', 4), ('thread-2', 'archived', 'Second', 'C:/new', 3);");
 
-    let page = list_codex_sessions_from_home(&root, 0, 50).unwrap();
-    assert_eq!(page.sessions.len(), 2);
-    assert_eq!(page.total_count, 2);
-    assert_eq!(page.sessions[0].id, "thread-1");
-    assert_eq!(page.sessions[0].title, "First new");
-    assert_eq!(page.sessions[0].updated_at_ms, Some(4000));
-    assert_eq!(page.sessions[1].id, "thread-2");
-    assert!(page.sessions[1].archived);
-    let second_page = list_codex_sessions_from_home(&root, 1, 1).unwrap();
-    assert_eq!(second_page.sessions.len(), 1);
-    assert_eq!(second_page.total_count, 2);
-    assert_eq!(second_page.sessions[0].id, "thread-2");
-    assert!(!second_page.has_more);
-    fs::remove_dir_all(root).unwrap();
+    let page = list_codex_sessions_from_home(&h.root, 0, 50).unwrap();
+    assert_eq!((page.sessions.len(), page.total_count), (2, 2));
+    assert_eq!((page.sessions[0].id.as_str(), page.sessions[0].title.as_str(), page.sessions[0].updated_at_ms), ("thread-1", "First new", Some(4000)));
+    assert_eq!((page.sessions[1].id.as_str(), page.sessions[1].archived), ("thread-2", true));
+
+    let p2 = list_codex_sessions_from_home(&h.root, 1, 1).unwrap();
+    assert_eq!((p2.sessions.len(), p2.total_count, p2.sessions[0].id.as_str(), p2.has_more), (1, 2, "thread-2", false));
 }
 
 #[test]
-fn list_includes_unindexed_sessions_without_rollout_metadata() {
-    let root = test_root("list-all-providers");
-    let api_id = "019f1234-abcd-7000-8000-000000000001";
-    let oauth_id = "019f1234-abcd-7000-8000-000000000002";
-    let api_rollout = root
-        .join("sessions")
-        .join(format!("rollout-2026-08-04T12-00-00-{api_id}.jsonl"));
-    let oauth_rollout = root
-        .join("archived_sessions")
-        .join(format!("rollout-2026-08-03T12-00-00-{oauth_id}.jsonl"));
-    fs::create_dir_all(api_rollout.parent().unwrap()).unwrap();
-    fs::create_dir_all(oauth_rollout.parent().unwrap()).unwrap();
-    fs::write(
-        &api_rollout,
-        "not parsed by the session list\n",
-    )
-    .unwrap();
-    fs::write(
-        &oauth_rollout,
-        "not parsed by the session list\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("session_index.jsonl"),
-        concat!(
-            "{\"id\":\"019f1234-abcd-7000-8000-000000000001\",\"thread_name\":\"API session\",\"updated_at\":\"2026-08-04T12:00:00Z\"}\n",
-            "{\"id\":\"019f1234-abcd-7000-8000-000000000002\",\"thread_name\":\"OAuth session\",\"updated_at\":\"2026-08-03T12:00:00Z\"}\n"
-        ),
-    )
-    .unwrap();
-
-    let page = list_codex_sessions_from_home(&root, 0, 50).unwrap();
+fn list_unindexed_rollouts_uses_filenames_and_index_without_parsing() {
+    // RFC3339 timestamps across active & archived rollouts
+    let h = TestCodexHome::new("list-all-providers");
+    let (api_id, oauth_id) = ("019f1234-abcd-7000-8000-000000000001", "019f1234-abcd-7000-8000-000000000002");
+    h.write(&format!("sessions/rollout-2026-08-04T12-00-00-{api_id}.jsonl"), "not parsed by the session list\n");
+    h.write(&format!("archived_sessions/rollout-2026-08-03T12-00-00-{oauth_id}.jsonl"), "not parsed by the session list\n");
+    h.write("session_index.jsonl", format!(
+        "{}\n{}\n",
+        json!({"id": api_id, "thread_name": "API session", "updated_at": "2026-08-04T12:00:00Z"}),
+        json!({"id": oauth_id, "thread_name": "OAuth session", "updated_at": "2026-08-03T12:00:00Z"}),
+    ));
+    let page = list_codex_sessions_from_home(&h.root, 0, 50).unwrap();
     assert_eq!(page.sessions.len(), 2);
-    assert_eq!(page.sessions[0].id, api_id);
-    assert_eq!(page.sessions[0].title, "API session");
-    assert!(!page.sessions[0].archived);
-    assert_eq!(page.sessions[1].id, oauth_id);
-    assert_eq!(page.sessions[1].title, "OAuth session");
-    assert!(page.sessions[1].archived);
-    assert!(page.sessions.iter().all(|session| session.cwd.is_empty() && session.model_provider.is_empty()));
-    fs::remove_dir_all(root).unwrap();
-}
+    assert_eq!((page.sessions[0].id.as_str(), page.sessions[0].title.as_str(), page.sessions[0].archived), (api_id, "API session", false));
+    assert_eq!((page.sessions[1].id.as_str(), page.sessions[1].title.as_str(), page.sessions[1].archived), (oauth_id, "OAuth session", true));
+    assert!(page.sessions.iter().all(|s| s.cwd.is_empty() && s.model_provider.is_empty()));
 
-#[test]
-fn listing_uses_filenames_and_index_without_parsing_rollouts() {
-    let root = test_root("list-no-rollout-reads");
-    fs::create_dir_all(root.join("sessions")).unwrap();
-    fs::create_dir_all(root.join("archived_sessions")).unwrap();
+    // Non-UTF8 rollout bytes + numeric timestamps + pagination
+    let h2 = TestCodexHome::new("list-no-rollout-reads");
     let mut index = String::new();
-    for number in 0..6 {
-        let id = format!("019f1234-abcd-7000-8000-{number:012}");
-        let directory = if number % 2 == 0 {
-            "sessions"
-        } else {
-            "archived_sessions"
-        };
-        let path = root
-            .join(directory)
-            .join(format!("rollout-2026-10-10T10-00-00-{id}.jsonl"));
-        fs::write(
-            path,
-            b"not JSON; listing must not read or parse this file\xff",
-        )
-        .unwrap();
-        index.push_str(&format!("{}\n", json!({"id":id,"thread_name":format!("Session {number}"),"updated_at":(1000 + number).to_string()})));
+    for n in 0..6 {
+        let id = format!("019f1234-abcd-7000-8000-{n:012}");
+        let dir = if n % 2 == 0 { "sessions" } else { "archived_sessions" };
+        h2.write(&format!("{dir}/rollout-2026-10-10T10-00-00-{id}.jsonl"), b"not JSON; listing must not read or parse this file\xff");
+        index.push_str(&format!("{}\n", json!({"id": id, "thread_name": format!("Session {n}"), "updated_at": (1000 + n).to_string()})));
     }
-    fs::write(root.join("session_index.jsonl"), index).unwrap();
-    let page = list_codex_sessions_from_home(&root, 2, 2).unwrap();
-    assert_eq!(page.total_count, 6);
-    assert_eq!(page.sessions.len(), 2);
-    assert!(page.has_more);
-    assert!(page.warnings.is_empty(), "{:?}", page.warnings);
-    assert_eq!(page.sessions[0].title, "Session 3");
-    assert!(page.sessions[0].archived);
-    assert_eq!(page.sessions[1].title, "Session 2");
-    assert!(!page.sessions[1].archived);
-    assert!(page
-        .sessions
-        .iter()
-        .all(|session| session.cwd.is_empty() && session.model_provider.is_empty()));
-    assert!(!root.join("backups_state").exists());
-    fs::remove_dir_all(root).unwrap();
+    h2.write("session_index.jsonl", index);
+    let p = list_codex_sessions_from_home(&h2.root, 2, 2).unwrap();
+    assert_eq!((p.total_count, p.sessions.len(), p.has_more), (6, 2, true));
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert_eq!((p.sessions[0].title.as_str(), p.sessions[0].archived), ("Session 3", true));
+    assert_eq!((p.sessions[1].title.as_str(), p.sessions[1].archived), ("Session 2", false));
+    assert!(p.sessions.iter().all(|s| s.cwd.is_empty() && s.model_provider.is_empty()));
+    assert!(!h2.path("backups_state").exists());
 }
 
 #[cfg(windows)]
 #[test]
 fn listing_succeeds_when_every_rollout_is_locked_against_reads() {
     use std::os::windows::fs::OpenOptionsExt;
-    let root = test_root("list-locked-rollouts");
-    fs::create_dir_all(root.join("sessions")).unwrap();
+    let h = TestCodexHome::new("list-locked-rollouts");
     let mut guards = Vec::new();
-    for number in 0..4 {
-        let path = root.join("sessions").join(format!(
-            "rollout-019f1234-abcd-7000-8000-{number:012}.jsonl"
-        ));
-        fs::write(&path, "secret message contents").unwrap();
-        guards.push(
-            fs::OpenOptions::new()
-                .read(true)
-                .share_mode(0)
-                .open(&path)
-                .unwrap(),
-        );
-        assert!(fs::File::open(&path).is_err());
+    for n in 0..4 {
+        let path = h.write(&format!("sessions/rollout-019f1234-abcd-7000-8000-{n:012}.jsonl"), "secret message contents");
+        guards.push(fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap());
+        assert!(File::open(&path).is_err());
     }
     for offset in [0, 2] {
-        let page = list_codex_sessions_from_home(&root, offset, 2).unwrap();
-        assert_eq!(page.total_count, 4);
-        assert_eq!(page.sessions.len(), 2);
+        let page = list_codex_sessions_from_home(&h.root, offset, 2).unwrap();
+        assert_eq!((page.total_count, page.sessions.len()), (4, 2));
         assert!(page.warnings.is_empty(), "{:?}", page.warnings);
     }
     drop(guards);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn list_accepts_optional_thread_columns_and_warns_about_a_broken_database() {
-    let root = test_root("list-optional");
-    let sqlite = root.join("sqlite");
-    fs::create_dir_all(&sqlite).unwrap();
-    let connection = Connection::open(sqlite.join("optional.sqlite3")).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT);\n\
-                 CREATE TABLE inbox_items (id TEXT PRIMARY KEY);\n\
-                 INSERT INTO threads VALUES ('optional-thread', 'Optional');",
-        )
-        .unwrap();
-    drop(connection);
-    fs::write(sqlite.join("broken.db"), b"not a sqlite database").unwrap();
+    let h = TestCodexHome::new("list-optional");
+    h.exec("sqlite/optional.sqlite3", "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT);\nCREATE TABLE inbox_items (id TEXT PRIMARY KEY);\nINSERT INTO threads VALUES ('optional-thread', 'Optional');");
+    h.write("sqlite/broken.db", b"not a sqlite database");
 
-    let page = list_codex_sessions_from_home(&root, 0, 0).unwrap();
-    assert_eq!(page.limit, 1);
-    assert_eq!(page.sessions.len(), 1);
-    assert_eq!(page.sessions[0].id, "optional-thread");
-    assert_eq!(page.sessions[0].cwd, "");
-    assert_eq!(page.sessions[0].updated_at_ms, None);
-    assert!(page
-        .warnings
-        .iter()
-        .any(|warning| warning.contains("broken.db")));
-    assert_eq!(
-        list_codex_sessions_from_home(&root, 0, usize::MAX)
-            .unwrap()
-            .limit,
-        MAX_PAGE_SIZE
-    );
-    fs::remove_dir_all(root).unwrap();
+    let page = list_codex_sessions_from_home(&h.root, 0, 0).unwrap();
+    assert_eq!((page.limit, page.sessions.len()), (1, 1));
+    assert_eq!((page.sessions[0].id.as_str(), page.sessions[0].cwd.as_str(), page.sessions[0].updated_at_ms), ("optional-thread", "", None));
+    assert!(page.warnings.iter().any(|w| w.contains("broken.db")));
+    assert_eq!(list_codex_sessions_from_home(&h.root, 0, usize::MAX).unwrap().limit, MAX_PAGE_SIZE);
 }
 
 #[test]
-fn deletion_backs_up_rows_and_removes_only_in_home_rollout() {
-    let root = test_root("delete");
-    let rollout = root.join("sessions/2026/rollout.jsonl");
-    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-    fs::write(&rollout, "session\n").unwrap();
-    create_threads_db(&root.join("state_5.sqlite"), &rollout);
+fn deletion_backup_and_skip_backup_modes() {
+    let req: DeleteCodexSessionsRequest = serde_json::from_value(json!({"sessionIds": ["thread-1"]})).unwrap();
+    assert!(!req.skip_backup);
 
-    let result = delete_codex_sessions_from_home(&root, vec!["thread-1".to_string()], false).unwrap();
-    assert_eq!(result.deleted_count, 1);
-    assert_eq!(result.results[0].status, "deleted");
-    assert!(!rollout.exists());
-    let backup = PathBuf::from(result.results[0].backup_path.as_ref().unwrap());
-    assert!(backup.join("metadata.json").is_file());
-    assert!(backup.join("database-0-rows.json").is_file());
-    let connection = Connection::open(root.join("state_5.sqlite")).unwrap();
-    assert_eq!(
-        connection
-            .query_row("SELECT COUNT(*) FROM threads", [], |row| row
-                .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
-    drop(connection);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn deletion_without_backup_removes_session_without_creating_backup_files() {
-    let root = test_root("delete-without-backup");
-    let rollout = root.join("sessions/2026/rollout.jsonl");
-    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-    fs::write(&rollout, "session\n").unwrap();
-    create_threads_db(&root.join("state_5.sqlite"), &rollout);
-
-    let result = delete_codex_sessions_from_home(&root, vec!["thread-1".to_string()], true).unwrap();
-    assert_eq!(result.deleted_count, 1);
-    assert_eq!(result.results[0].status, "deleted");
-    assert!(result.results[0].backup_path.is_none());
-    assert!(!rollout.exists());
-    assert!(!root.join("backups_state").exists());
-    let connection = Connection::open(root.join("state_5.sqlite")).unwrap();
-    assert_eq!(
-        connection
-            .query_row("SELECT COUNT(*) FROM threads", [], |row| row.get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
-    drop(connection);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn deletion_request_keeps_backup_enabled_for_existing_callers() {
-    let request: DeleteCodexSessionsRequest =
-        serde_json::from_value(json!({"sessionIds": ["thread-1"]})).unwrap();
-    assert!(!request.skip_backup);
+    for skip_backup in [false, true] {
+        let h = TestCodexHome::new("delete-mode");
+        let rollout = h.write("sessions/2026/rollout.jsonl", "session\n");
+        h.seed_threads_db(&rollout);
+        let res = delete_codex_sessions_from_home(&h.root, vec!["thread-1".into()], skip_backup).unwrap();
+        assert_eq!((res.deleted_count, res.results[0].status.as_str()), (1, "deleted"));
+        assert!(!rollout.exists());
+        assert_eq!(h.count("state_5.sqlite", "threads"), 0);
+        if skip_backup {
+            assert!(res.results[0].backup_path.is_none());
+            assert!(!h.path("backups_state").exists());
+        } else {
+            let backup = PathBuf::from(res.results[0].backup_path.as_ref().unwrap());
+            assert!(backup.join("metadata.json").is_file() && backup.join("database-0-rows.json").is_file());
+        }
+    }
 }
 
 #[test]
 fn deletion_cleans_known_relations_and_preserves_outside_rollouts() {
-    let root = test_root("delete-relations");
-    let outside_rollout = root.with_extension("outside.jsonl");
-    fs::write(&outside_rollout, "outside\n").unwrap();
-    let database = root.join("state_5.sqlite");
-    create_threads_db(&database, &outside_rollout);
-    let connection = Connection::open(&database).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE thread_goals (thread_id TEXT, goal TEXT);\n\
-                 CREATE TABLE stage1_outputs (thread_id TEXT, output TEXT);\n\
-                 CREATE TABLE local_thread_catalog (thread_id TEXT, value TEXT);\n\
-                 CREATE TABLE thread_timeline_ledger (thread_id TEXT, value TEXT);\n\
-                 CREATE TABLE automation_runs (thread_id TEXT, title TEXT);\n\
-                 CREATE TABLE inbox_items (id TEXT, thread_id TEXT);\n\
-                 CREATE TABLE agent_job_items (id TEXT, assigned_thread_id TEXT);\n\
-                 INSERT INTO thread_goals VALUES ('thread-1', 'goal');\n\
-                 INSERT INTO thread_spawn_edges VALUES ('thread-1', 'child');\n\
-                 INSERT INTO stage1_outputs VALUES ('thread-1', 'output');\n\
-                 INSERT INTO local_thread_catalog VALUES ('thread-1', 'catalog');\n\
-                 INSERT INTO thread_timeline_ledger VALUES ('thread-1', 'timeline');\n\
-                 INSERT INTO automation_runs VALUES ('thread-1', 'automation');\n\
-                 INSERT INTO inbox_items VALUES ('inbox-1', 'thread-1');\n\
-                 INSERT INTO agent_job_items VALUES ('job-1', 'thread-1');",
-        )
-        .unwrap();
-    drop(connection);
-
-    let result = delete_codex_sessions_from_home(&root, vec!["thread-1".to_string()], false).unwrap();
-    assert_eq!(result.results[0].status, "partial");
-    assert!(outside_rollout.is_file());
-    let backup = PathBuf::from(result.results[0].backup_path.as_ref().unwrap());
-    let metadata = fs::read_to_string(backup.join("metadata.json")).unwrap();
+    let mut h = TestCodexHome::new("delete-relations");
+    let outside = h.write_outside("outside.jsonl", "outside\n");
+    h.seed_threads_db(&outside);
+    h.exec("state_5.sqlite", "
+        CREATE TABLE thread_goals (thread_id TEXT, goal TEXT);
+        CREATE TABLE stage1_outputs (thread_id TEXT, output TEXT);
+        CREATE TABLE local_thread_catalog (thread_id TEXT, value TEXT);
+        CREATE TABLE thread_timeline_ledger (thread_id TEXT, value TEXT);
+        CREATE TABLE automation_runs (thread_id TEXT, title TEXT);
+        CREATE TABLE inbox_items (id TEXT, thread_id TEXT);
+        CREATE TABLE agent_job_items (id TEXT, assigned_thread_id TEXT);
+        INSERT INTO thread_goals VALUES ('thread-1', 'goal');
+        INSERT INTO thread_spawn_edges VALUES ('thread-1', 'child');
+        INSERT INTO stage1_outputs VALUES ('thread-1', 'output');
+        INSERT INTO local_thread_catalog VALUES ('thread-1', 'catalog');
+        INSERT INTO thread_timeline_ledger VALUES ('thread-1', 'timeline');
+        INSERT INTO automation_runs VALUES ('thread-1', 'automation');
+        INSERT INTO inbox_items VALUES ('inbox-1', 'thread-1');
+        INSERT INTO agent_job_items VALUES ('job-1', 'thread-1');
+    ");
+    let res = delete_codex_sessions_from_home(&h.root, vec!["thread-1".into()], false).unwrap();
+    assert_eq!(res.results[0].status, "partial");
+    assert!(outside.is_file());
+    let metadata = fs::read_to_string(PathBuf::from(res.results[0].backup_path.as_ref().unwrap()).join("metadata.json")).unwrap();
     assert!(metadata.contains("outside Codex session directories"));
-
-    let connection = Connection::open(&database).unwrap();
-    for table in [
-        "threads",
-        "thread_dynamic_tools",
-        "thread_goals",
-        "thread_spawn_edges",
-        "stage1_outputs",
-        "local_thread_catalog",
-        "thread_timeline_ledger",
-        "automation_runs",
-        "inbox_items",
-    ] {
-        let count = connection
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
-        assert_eq!(count, 0, "{table} should be cleaned");
+    for t in ["threads", "thread_dynamic_tools", "thread_goals", "thread_spawn_edges", "stage1_outputs", "local_thread_catalog", "thread_timeline_ledger", "automation_runs", "inbox_items"] {
+        assert_eq!(h.count("state_5.sqlite", t), 0, "{t} should be cleaned");
     }
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT COUNT(*) FROM agent_job_items WHERE assigned_thread_id IS NULL",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-        1
-    );
-    drop(connection);
-    fs::remove_dir_all(root).unwrap();
-    fs::remove_file(outside_rollout).unwrap();
+    assert_eq!(h.query::<i64>("state_5.sqlite", "SELECT COUNT(*) FROM agent_job_items WHERE assigned_thread_id IS NULL", [], |r| r.get(0)), 1);
 }
 
 #[test]
-fn deletion_skips_related_tables_that_lack_optional_thread_columns() {
-    let root = test_root("delete-optional");
-    let rollout = root.join("sessions/rollout.jsonl");
-    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-    fs::write(&rollout, "session\n").unwrap();
-    let database = root.join("state_5.sqlite");
-    create_threads_db(&database, &rollout);
-    let connection = Connection::open(&database).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE thread_goals (id TEXT PRIMARY KEY);\n\
-                 CREATE TABLE inbox_items (id TEXT PRIMARY KEY);\n\
-                 INSERT INTO thread_goals VALUES ('goal-1');\n\
-                 INSERT INTO inbox_items VALUES ('inbox-1');",
-        )
-        .unwrap();
-    drop(connection);
+fn deletion_skips_optional_columns_and_handles_transaction_failures() {
+    // Missing optional thread_id columns are left untouched
+    let h = TestCodexHome::new("delete-optional");
+    let rollout = h.write("sessions/rollout.jsonl", "session\n");
+    h.seed_threads_db(&rollout);
+    h.exec("state_5.sqlite", "CREATE TABLE thread_goals (id TEXT PRIMARY KEY); CREATE TABLE inbox_items (id TEXT PRIMARY KEY); INSERT INTO thread_goals VALUES ('goal-1'); INSERT INTO inbox_items VALUES ('inbox-1');");
+    assert_eq!(delete_codex_sessions_from_home(&h.root, vec!["thread-1".into()], false).unwrap().results[0].status, "deleted");
+    assert_eq!((h.count("state_5.sqlite", "thread_goals"), h.count("state_5.sqlite", "inbox_items")), (1, 1));
 
-    let result = delete_codex_sessions_from_home(&root, vec!["thread-1".to_string()], false).unwrap();
-    assert_eq!(result.results[0].status, "deleted");
-    let connection = Connection::open(&database).unwrap();
-    assert_eq!(
-        connection
-            .query_row("SELECT COUNT(*) FROM thread_goals", [], |row| row
-                .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        connection
-            .query_row("SELECT COUNT(*) FROM inbox_items", [], |row| row
-                .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    drop(connection);
-    fs::remove_dir_all(root).unwrap();
+    // Blocked delete trigger: alone -> failed; after earlier DB committed -> partial
+    for with_earlier_db in [false, true] {
+        let h = TestCodexHome::new("delete-failure");
+        let rollout = h.write("sessions/rollout.jsonl", "session\n");
+        h.seed_threads_db(&rollout);
+        h.exec("state_5.sqlite", "CREATE TRIGGER block_thread_delete BEFORE DELETE ON threads BEGIN SELECT RAISE(ABORT, 'blocked by test'); END;");
+        if with_earlier_db {
+            h.exec("sqlite/codex-dev.db", "CREATE TABLE automation_runs (thread_id TEXT PRIMARY KEY); CREATE TABLE inbox_items (id TEXT PRIMARY KEY, thread_id TEXT); INSERT INTO automation_runs VALUES ('thread-1'); INSERT INTO inbox_items VALUES ('inbox-1', 'thread-1');");
+        }
+        let res = delete_codex_sessions_from_home(&h.root, vec!["thread-1".into()], false).unwrap();
+        let backup = PathBuf::from(res.results[0].backup_path.as_ref().unwrap());
+        assert!(backup.join("database-0-rows.json").is_file());
+        assert!(rollout.is_file());
+        assert_eq!((h.count("state_5.sqlite", "threads"), h.count("state_5.sqlite", "thread_dynamic_tools")), (1, 1));
+        if with_earlier_db {
+            assert_eq!((res.results[0].status.as_str(), res.deleted_count), ("partial", 1));
+            assert_eq!(h.count("sqlite/codex-dev.db", "automation_runs"), 0);
+        } else {
+            assert_eq!(res.results[0].status, "failed");
+        }
+    }
 }
 
 #[test]
-fn deletion_failure_keeps_transaction_rows_and_returns_the_backup() {
-    let root = test_root("delete-failure");
-    let rollout = root.join("sessions/rollout.jsonl");
-    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-    fs::write(&rollout, "session\n").unwrap();
-    let database = root.join("state_5.sqlite");
-    create_threads_db(&database, &rollout);
-    let connection = Connection::open(&database).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TRIGGER block_thread_delete BEFORE DELETE ON threads\n\
-                 BEGIN SELECT RAISE(ABORT, 'blocked by test'); END;",
-        )
-        .unwrap();
-    drop(connection);
-
-    let result = delete_codex_sessions_from_home(&root, vec!["thread-1".to_string()], false).unwrap();
-    assert_eq!(result.results[0].status, "failed");
-    let backup = PathBuf::from(result.results[0].backup_path.as_ref().unwrap());
-    assert!(backup.join("database-0-rows.json").is_file());
-    assert!(rollout.is_file());
-    let connection = Connection::open(&database).unwrap();
-    assert_eq!(
-        connection
-            .query_row("SELECT COUNT(*) FROM threads", [], |row| row
-                .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        connection
-            .query_row("SELECT COUNT(*) FROM thread_dynamic_tools", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap(),
-        1
-    );
-    drop(connection);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn deletion_reports_partial_when_an_earlier_database_transaction_committed() {
-    let root = test_root("delete-partial-database");
-    let rollout = root.join("sessions/rollout.jsonl");
-    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-    fs::write(&rollout, "session\n").unwrap();
-    let legacy_path = root.join("state_5.sqlite");
-    create_threads_db(&legacy_path, &rollout);
-    let legacy = Connection::open(&legacy_path).unwrap();
-    legacy
-        .execute_batch(
-            "CREATE TRIGGER block_thread_delete BEFORE DELETE ON threads\n\
-                 BEGIN SELECT RAISE(ABORT, 'blocked by test'); END;",
-        )
-        .unwrap();
-    drop(legacy);
-    let sqlite = root.join("sqlite");
-    fs::create_dir_all(&sqlite).unwrap();
-    let automation_path = sqlite.join("codex-dev.db");
-    let automation = Connection::open(&automation_path).unwrap();
-    automation
-        .execute_batch(
-            "CREATE TABLE automation_runs (thread_id TEXT PRIMARY KEY);\n\
-                 CREATE TABLE inbox_items (id TEXT PRIMARY KEY, thread_id TEXT);\n\
-                 INSERT INTO automation_runs VALUES ('thread-1');\n\
-                 INSERT INTO inbox_items VALUES ('inbox-1', 'thread-1');",
-        )
-        .unwrap();
-    drop(automation);
-
-    let result = delete_codex_sessions_from_home(&root, vec!["thread-1".to_string()], false).unwrap();
-    assert_eq!(result.results[0].status, "partial");
-    assert_eq!(result.deleted_count, 1);
-    assert!(result.results[0].backup_path.is_some());
-    let automation = Connection::open(&automation_path).unwrap();
-    assert_eq!(
-        automation
-            .query_row("SELECT COUNT(*) FROM automation_runs", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap(),
-        0
-    );
-    let legacy = Connection::open(&legacy_path).unwrap();
-    assert_eq!(
-        legacy
-            .query_row("SELECT COUNT(*) FROM threads", [], |row| row
-                .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    drop(automation);
-    drop(legacy);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn provider_repair_updates_rollout_and_sqlite_and_preserves_projectless_cwd() {
-    let root = test_root("repair");
-    fs::create_dir_all(root.join("sessions")).unwrap();
-    fs::write(root.join("config.toml"), "model_provider = \"cpa-gui\"\n").unwrap();
-    fs::write(
-        root.join(".codex-global-state.json"),
-        r#"{"projectless-thread-ids":["thread-1"]}"#,
-    )
-    .unwrap();
-    let rollout = root.join("sessions/rollout.jsonl");
-    fs::write(
-        &rollout,
-        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"cwd\":\"C:/new\",\"model_provider\":\"openai\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\"}}\n",
-    )
-    .unwrap();
-    create_threads_db(&root.join("state_5.sqlite"), &rollout);
-
-    let result = repair_codex_session_metadata_from_home(&root, "cpa-gui", |_| {}).unwrap();
-    assert_eq!(result.changed_rollout_files, 1);
-    assert_eq!(result.sqlite_rows_updated, 2);
-    let backup = PathBuf::from(result.backup_path.as_ref().unwrap());
-    assert!(backup.join("databases/state_5.sqlite").is_file());
-    assert!(backup.join(".codex-global-state.json").is_file());
+fn provider_repair_rollout_sqlite_projectless_no_change_and_crlf() {
+    // Updates rollout + sqlite, preserves projectless cwd
+    let h = TestCodexHome::new("repair");
+    h.write("config.toml", "model_provider = \"cpa-gui\"\n");
+    h.write(".codex-global-state.json", r#"{"projectless-thread-ids":["thread-1"]}"#);
+    let rollout = h.write("sessions/rollout.jsonl", "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"cwd\":\"C:/new\",\"model_provider\":\"openai\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\"}}\n");
+    h.seed_threads_db(&rollout);
+    let res = repair_codex_session_metadata_from_home(&h.root, "cpa-gui", |_| {}).unwrap();
+    assert_eq!((res.changed_rollout_files, res.sqlite_rows_updated), (1, 2));
+    let backup = PathBuf::from(res.backup_path.unwrap());
+    assert!(backup.join("databases/state_5.sqlite").is_file() && backup.join(".codex-global-state.json").is_file());
     assert!(fs::read_to_string(&rollout).unwrap().contains("cpa-gui"));
-    let connection = Connection::open(root.join("state_5.sqlite")).unwrap();
-    let row = connection
-        .query_row(
-            "SELECT model_provider, has_user_event, cwd FROM threads WHERE id = 'thread-1'",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(row, ("cpa-gui".to_string(), 1, "C:/old".to_string()));
-    drop(connection);
-    fs::remove_dir_all(root).unwrap();
-}
+    let row: (String, i64, String) = h.query("state_5.sqlite", "SELECT model_provider, has_user_event, cwd FROM threads WHERE id = 'thread-1'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+    assert_eq!(row, ("cpa-gui".into(), 1, "C:/old".into()));
 
-#[test]
-fn provider_repair_no_change_does_not_create_a_backup() {
-    let root = test_root("repair-no-change");
-    fs::create_dir_all(root.join("sessions")).unwrap();
-    let rollout = root.join("sessions/rollout.jsonl");
-    fs::write(
-        &rollout,
-        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"cpa-gui\"}}\n",
-    )
-    .unwrap();
+    // No-op creates no backup
+    let h_noop = TestCodexHome::new("repair-no-change");
+    h_noop.write("sessions/rollout.jsonl", "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"cpa-gui\"}}\n");
+    let res = repair_codex_session_metadata_from_home(&h_noop.root, "cpa-gui", |_| {}).unwrap();
+    assert_eq!((res.changed_rollout_files, res.sqlite_rows_updated, res.backup_path), (0, 0, None));
+    assert!(!h_noop.path("backups_state").exists());
 
-    let result = repair_codex_session_metadata_from_home(&root, "cpa-gui", |_| {}).unwrap();
-    assert_eq!(result.changed_rollout_files, 0);
-    assert_eq!(result.sqlite_rows_updated, 0);
-    assert_eq!(result.backup_path, None);
-    assert!(!root.join("backups_state").exists());
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn provider_repair_updates_all_metadata_lines_and_preserves_mtime_and_crlf() {
-    let root = test_root("repair-multiple-meta");
-    fs::create_dir_all(root.join("archived_sessions/2026/07")).unwrap();
-    let rollout = root.join("archived_sessions/2026/07/rollout.jsonl");
-    let original = concat!(
+    // Multiple session_meta lines + encrypted_content warning + CRLF + mtime preserved
+    let h_crlf = TestCodexHome::new("repair-multiple-meta");
+    let rollout = h_crlf.write("archived_sessions/2026/07/rollout.jsonl", concat!(
         "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"openai\"}}\r\n",
         "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"legacy\"}}\r\n",
         "{\"type\":\"response_item\",\"payload\":{\"encrypted_content\":\"ciphertext\"}}\r\n"
-    );
-    fs::write(&rollout, original).unwrap();
-    let expected_mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    fs::File::options()
-        .write(true)
-        .open(&rollout)
-        .unwrap()
-        .set_times(fs::FileTimes::new().set_modified(expected_mtime))
-        .unwrap();
+    ));
+    let expected_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    File::options().write(true).open(&rollout).unwrap().set_times(fs::FileTimes::new().set_modified(expected_mtime)).unwrap();
     let before_mtime = fs::metadata(&rollout).unwrap().modified().unwrap();
-
-    let result = repair_codex_session_metadata_from_home(&root, "cpa-gui", |_| {}).unwrap();
-    assert_eq!(result.changed_rollout_files, 1);
-    assert!(result.encrypted_content_warning.is_some());
+    let res = repair_codex_session_metadata_from_home(&h_crlf.root, "cpa-gui", |_| {}).unwrap();
+    assert!(res.changed_rollout_files == 1 && res.encrypted_content_warning.is_some());
     let next = fs::read(&rollout).unwrap();
-    let next_text = String::from_utf8(next.clone()).unwrap();
-    assert_eq!(next_text.matches("cpa-gui").count(), 2);
-    assert!(next
-        .iter()
-        .enumerate()
-        .filter(|(_, byte)| **byte == b'\n')
-        .all(|(index, _)| index > 0 && next[index - 1] == b'\r'));
-    assert_eq!(
-        fs::metadata(&rollout).unwrap().modified().unwrap(),
-        before_mtime
-    );
-    fs::remove_dir_all(root).unwrap();
+    assert_eq!(String::from_utf8(next.clone()).unwrap().matches("cpa-gui").count(), 2);
+    assert!(next.iter().enumerate().filter(|(_, b)| **b == b'\n').all(|(i, _)| i > 0 && next[i - 1] == b'\r'));
+    assert_eq!(fs::metadata(&rollout).unwrap().modified().unwrap(), before_mtime);
 }
 
 #[test]
-fn provider_repair_updates_thread_settings_applied_and_local_thread_catalog() {
-    let root = test_root("repair-thread-settings-applied");
-    fs::create_dir_all(root.join("sessions")).unwrap();
-    let rollout = root.join("sessions/rollout.jsonl");
-    let original = concat!(
+fn provider_repair_thread_settings_and_local_catalog_backup() {
+    // thread_settings_applied + local_thread_catalog scoped to local hosts
+    let h = TestCodexHome::new("repair-thread-settings-applied");
+    let rollout = h.write("sessions/rollout.jsonl", concat!(
         "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"cpa-gui\"}}\n",
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_id\":\"thread-1\",\"thread_settings\":{\"model\":\"claude-opus-5-5\",\"model_provider_id\":\"openai\"}}}\n"
+    ));
+    h.seed_threads_db(&rollout);
+    h.exec("sqlite/codex-dev.db", "
+        CREATE TABLE inbox_items (id TEXT, thread_id TEXT);
+        CREATE TABLE local_thread_catalog_hosts (host_id TEXT PRIMARY KEY, host_kind TEXT NOT NULL);
+        CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, model_provider TEXT, PRIMARY KEY (host_id, thread_id));
+        INSERT INTO local_thread_catalog_hosts VALUES ('local', 'local'), ('chatgpt:account', 'chatgpt'), ('ssh:box', 'ssh');
+        INSERT INTO local_thread_catalog VALUES ('local', 'thread-1', 'openai'), ('chatgpt:account', 'cloud-1', NULL), ('ssh:box', 'remote-1', 'openai');
+    ");
+    assert_eq!(repair_codex_session_metadata_from_home(&h.root, "cpa-gui", |_| {}).unwrap().changed_rollout_files, 1);
+    let updated = fs::read_to_string(&rollout).unwrap();
+    assert!(!updated.contains("\"model_provider_id\":\"openai\"") && updated.contains("\"model_provider_id\":\"cpa-gui\""));
+    let provider_of = |t: &str| h.query::<Option<String>>("sqlite/codex-dev.db", "SELECT model_provider FROM local_thread_catalog WHERE thread_id = ?1", [t], |r| r.get(0));
+    assert_eq!((provider_of("thread-1").as_deref(), provider_of("cloud-1"), provider_of("remote-1").as_deref()), (Some("cpa-gui"), None, Some("openai")));
+
+    // Catalog-only provider change still creates a backup before applying
+    let h2 = TestCodexHome::new("repair-catalog-backup");
+    h2.write("sessions/rollout.jsonl", "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"cpa-gui\"}}\n");
+    h2.exec("sqlite/codex-dev.db", "CREATE TABLE inbox_items (id TEXT, thread_id TEXT); CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, model_provider TEXT, PRIMARY KEY (host_id, thread_id)); INSERT INTO local_thread_catalog VALUES ('local', 'thread-1', 'openai');");
+    let res = repair_codex_session_metadata_from_home(&h2.root, "cpa-gui", |_| {}).unwrap();
+    assert_eq!((res.changed_rollout_files, res.sqlite_rows_updated), (0, 1));
+    let backed = Connection::open(PathBuf::from(res.backup_path.expect("catalog rewrite needs backup")).join("databases/sqlite/codex-dev.db")).unwrap();
+    assert_eq!(backed.query_row("SELECT model_provider FROM local_thread_catalog", [], |r| r.get::<_, String>(0)).unwrap(), "openai");
+}
+
+#[test]
+fn repair_backup_wal_vacuum_rotation_and_lock_detection() {
+    let h = TestCodexHome::new("repair-wal-vacuum");
+    let db = h.exec(
+        "state_5.sqlite",
+        "PRAGMA journal_mode=WAL; CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT); INSERT INTO threads VALUES ('thread-1', 'openai');",
     );
-    fs::write(&rollout, original).unwrap();
-    create_threads_db(&root.join("state_5.sqlite"), &rollout);
-    fs::create_dir_all(root.join("sqlite")).unwrap();
-    let desktop_db = root.join("sqlite/codex-dev.db");
-    Connection::open(&desktop_db)
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE inbox_items (id TEXT, thread_id TEXT);\n\
-                 CREATE TABLE local_thread_catalog_hosts (host_id TEXT PRIMARY KEY, host_kind TEXT NOT NULL);\n\
-                 CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, model_provider TEXT, PRIMARY KEY (host_id, thread_id));\n\
-                 INSERT INTO local_thread_catalog_hosts VALUES ('local', 'local'), ('chatgpt:account', 'chatgpt'), ('ssh:box', 'ssh');\n\
-                 INSERT INTO local_thread_catalog VALUES ('local', 'thread-1', 'openai'), ('chatgpt:account', 'cloud-1', NULL), ('ssh:box', 'remote-1', 'openai');",
-        )
-        .unwrap();
-
-    let result = repair_codex_session_metadata_from_home(&root, "cpa-gui", |_| {}).unwrap();
-    assert_eq!(result.changed_rollout_files, 1);
-    let updated_text = fs::read_to_string(&rollout).unwrap();
-    assert!(!updated_text.contains("\"model_provider_id\":\"openai\""));
-    assert!(updated_text.contains("\"model_provider_id\":\"cpa-gui\""));
-
-    let connection = Connection::open(&desktop_db).unwrap();
-    let provider_of = |thread: &str| -> Option<String> {
-        connection
-            .query_row(
-                "SELECT model_provider FROM local_thread_catalog WHERE thread_id = ?1",
-                [thread],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
-    assert_eq!(provider_of("thread-1").as_deref(), Some("cpa-gui"));
-    // Cloud and remote-host threads are not local sessions of this CODEX_HOME.
-    assert_eq!(provider_of("cloud-1"), None);
-    assert_eq!(provider_of("remote-1").as_deref(), Some("openai"));
-    drop(connection);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn catalog_only_provider_change_is_backed_up_before_it_is_applied() {
-    let root = test_root("repair-catalog-backup");
-    fs::create_dir_all(root.join("sessions")).unwrap();
-    fs::write(
-        root.join("sessions/rollout.jsonl"),
-        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"cpa-gui\"}}\n",
-    )
-    .unwrap();
-    fs::create_dir_all(root.join("sqlite")).unwrap();
-    let desktop_db = root.join("sqlite/codex-dev.db");
-    Connection::open(&desktop_db)
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE inbox_items (id TEXT, thread_id TEXT);\n\
-                 CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, model_provider TEXT, PRIMARY KEY (host_id, thread_id));\n\
-                 INSERT INTO local_thread_catalog VALUES ('local', 'thread-1', 'openai');",
-        )
-        .unwrap();
-
-    let result = repair_codex_session_metadata_from_home(&root, "cpa-gui", |_| {}).unwrap();
-    assert_eq!(result.changed_rollout_files, 0);
-    assert_eq!(result.sqlite_rows_updated, 1);
-    let backup = PathBuf::from(result.backup_path.expect("a catalog rewrite needs a backup"));
-    let backed_up = Connection::open(backup.join("databases/sqlite/codex-dev.db")).unwrap();
-    let provider: String = backed_up
-        .query_row("SELECT model_provider FROM local_thread_catalog", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(provider, "openai");
-    drop(backed_up);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn repair_backup_copies_sqlite_sidecars_and_global_state() {
-    let root = test_root("repair-sidecars");
-    let database = root.join("state_5.sqlite");
-    fs::write(&database, b"database").unwrap();
-    fs::write(format!("{}-wal", database.to_string_lossy()), b"wal").unwrap();
-    fs::write(format!("{}-shm", database.to_string_lossy()), b"shm").unwrap();
-    fs::write(root.join(".codex-global-state.json"), b"{}").unwrap();
-
+    // Keep a WAL writer connection open so `-wal`/`-shm` are active while backing up.
+    let live_conn = Connection::open(&db).unwrap();
+    live_conn.execute("INSERT INTO threads VALUES ('thread-2', 'legacy')", []).unwrap();
+    h.write(".codex-global-state.json", b"{}");
     let backup = create_repair_backup(
-        &root,
-        std::slice::from_ref(&database),
+        &h.root,
+        std::slice::from_ref(&db),
         &[],
+        &[],
+        &HashSet::new(),
+        &HashSet::new(),
         "provider-repair",
         "cpa-gui",
     )
     .unwrap();
-    for name in ["state_5.sqlite", "state_5.sqlite-wal", "state_5.sqlite-shm"] {
-        assert!(backup.join("databases").join(name).is_file());
+    let backed_db = backup.dir.join("databases/state_5.sqlite");
+    assert!(backed_db.is_file());
+    assert!(!backup.dir.join("databases/state_5.sqlite-wal").exists());
+    assert!(!backup.dir.join("databases/state_5.sqlite-shm").exists());
+    // Self-contained VACUUM INTO snapshot includes the live WAL transaction.
+    let backed_conn = Connection::open(&backed_db).unwrap();
+    let count: i64 = backed_conn.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 2);
+    assert!(backup.dir.join(".codex-global-state.json").is_file());
+    drop(live_conn);
+
+    let h_rot = TestCodexHome::new("repair-rotation");
+    for i in 0..7 {
+        let dir = create_operation_directory(&h_rot.root, "session-repair", &format!("repair-{i}")).unwrap();
+        fs::write(dir.join("marker"), i.to_string()).unwrap();
     }
-    assert!(backup.join(".codex-global-state.json").is_file());
-    fs::remove_dir_all(root).unwrap();
-}
+    prune_repair_backups(&h_rot.root).unwrap();
+    let count = fs::read_dir(backup_category_root(&h_rot.root, "session-repair")).unwrap()
+        .filter_map(Result::ok).filter(|e| e.path().is_dir()).count();
+    assert_eq!(count, REPAIR_BACKUP_KEEP_COUNT);
 
-#[test]
-fn repair_backup_rotation_keeps_only_the_latest_five_directories() {
-    let root = test_root("repair-rotation");
-    for index in 0..7 {
-        let directory =
-            create_operation_directory(&root, "session-repair", &format!("repair-{index}"))
-                .unwrap();
-        fs::write(directory.join("marker"), index.to_string()).unwrap();
+    for (msg, expected) in [
+        ("os error 32", true),
+        ("database is locked", true),
+        ("The process cannot access the file because it is being used by another process", true),
+        ("database disk image is malformed", false),
+    ] {
+        assert_eq!(is_locked_error_message(msg), expected, "{msg}");
     }
-    prune_repair_backups(&root).unwrap();
-    let directories =
-        fs::read_dir(root.join("backups_state/easy-cli-proxy-api/session-repair"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().is_dir())
-            .count();
-    assert_eq!(directories, REPAIR_BACKUP_KEEP_COUNT);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn lock_error_detection_covers_rollout_and_sqlite_lock_messages() {
-    assert!(is_locked_error_message("os error 32"));
-    assert!(is_locked_error_message("database is locked"));
-    assert!(is_locked_error_message(
-        "The process cannot access the file because it is being used by another process"
-    ));
-    assert!(!is_locked_error_message("database disk image is malformed"));
-}
-
-#[test]
-fn session_index_cleanup_preserves_live_and_unknown_records_and_checks_snapshot() {
-    let root = test_root("index");
-    fs::create_dir_all(root.join("sessions")).unwrap();
-    let live = "019f480d-bbc6-7b62-8a46-99597db8bde7";
-    let database_live = "019f480d-bbc6-7b62-8a46-99597db8bde8";
-    let stale = "019f4e36-490e-7ae0-8e78-a8b3ab33a428";
-    fs::write(
-        root.join("sessions")
-            .join(format!("rollout-2026-{live}.jsonl")),
-        "{}\n",
-    )
-    .unwrap();
-    let database = Connection::open(root.join("state_5.sqlite")).unwrap();
-    database
-        .execute_batch(&format!(
-            "CREATE TABLE threads (id TEXT PRIMARY KEY);\n\
-                 INSERT INTO threads VALUES ('{database_live}');"
-        ))
-        .unwrap();
-    drop(database);
-    let line = |id: &str, title: &str| {
-        json!({"id": id, "thread_name": title, "updated_at": "2026-07-25T00:00:00Z"})
-            .to_string()
-    };
-    let original = format!(
-        "{}\n{}\n{}\n{{\"id\":\"future-id\",\"thread_name\":\"Future\",\"updated_at\":\"now\",\"future\":true}}\n{{\"kind\":\"future\"}}\n",
-        line(live, "Live"),
-        line(database_live, "Database live"),
-        line(stale, "Stale")
+fn session_index_cleanup_and_corrupt_database_guard() {
+    let h = TestCodexHome::new("index");
+    let (live, db_live, stale) = (
+        "019f480d-bbc6-7b62-8a46-99597db8bde7",
+        "019f480d-bbc6-7b62-8a46-99597db8bde8",
+        "019f4e36-490e-7ae0-8e78-a8b3ab33a428",
     );
-    fs::write(root.join("session_index.jsonl"), &original).unwrap();
+    h.write(&format!("sessions/rollout-2026-{live}.jsonl"), "{}\n");
+    h.exec("state_5.sqlite", &format!("CREATE TABLE threads (id TEXT PRIMARY KEY); INSERT INTO threads VALUES ('{db_live}');"));
+    let line = |id: &str, title: &str| json!({"id": id, "thread_name": title, "updated_at": "2026-07-25T00:00:00Z"}).to_string();
+    h.write("session_index.jsonl", format!(
+        "{}\n{}\n{}\n{{\"id\":\"future-id\",\"thread_name\":\"Future\",\"updated_at\":\"now\",\"future\":true}}\n{{\"kind\":\"future\"}}\n",
+        line(live, "Live"), line(db_live, "Database live"), line(stale, "Stale")
+    ));
 
-    let preview = preview_session_index_cleanup_from_home(&root).unwrap();
-    assert_eq!(preview.candidates.len(), 1);
-    assert_eq!(preview.candidates[0].id, stale);
-    assert!(apply_session_index_cleanup_from_home(
-        &root,
-        "bad-snapshot",
-        &[stale.to_string()],
-        false
-    )
-    .is_err());
-    let result = apply_session_index_cleanup_from_home(
-        &root,
-        &preview.snapshot_sha256,
-        &[stale.to_string()],
-        false,
-    )
-    .unwrap();
-    assert_eq!(result.pruned_entries, 1);
-    assert!(PathBuf::from(result.backup_path.as_ref().unwrap())
-        .join("session_index.jsonl")
-        .is_file());
-    let next = fs::read_to_string(root.join("session_index.jsonl")).unwrap();
-    assert!(next.contains(live));
-    assert!(next.contains(database_live));
-    assert!(!next.contains(stale));
-    assert!(next.contains("future"));
-    fs::remove_dir_all(root).unwrap();
+    let preview = preview_session_index_cleanup_from_home(&h.root).unwrap();
+    assert_eq!((preview.candidates.len(), preview.candidates[0].id.as_str()), (1, stale));
+    assert!(apply_session_index_cleanup_from_home(&h.root, "bad-snapshot", &[stale.into()], false).is_err());
+    let res = apply_session_index_cleanup_from_home(&h.root, &preview.snapshot_sha256, &[stale.into()], false).unwrap();
+    assert_eq!(res.pruned_entries, 1);
+    assert!(PathBuf::from(res.backup_path.unwrap()).join("session_index.jsonl").is_file());
+    let next = fs::read_to_string(h.path("session_index.jsonl")).unwrap();
+    assert!(next.contains(live) && next.contains(db_live) && !next.contains(stale) && next.contains("future"));
+
+    // Corrupt database refuses to guess
+    let h2 = TestCodexHome::new("index-corrupt-database");
+    h2.write("sqlite/broken.db", b"not sqlite");
+    h2.write("session_index.jsonl", "{\"id\":\"thread-1\",\"thread_name\":\"Maybe live\",\"updated_at\":\"now\"}\n");
+    assert!(preview_session_index_cleanup_from_home(&h2.root).unwrap_err().contains("invalid session record check aborted"));
+    assert!(h2.path("session_index.jsonl").is_file());
 }
 
 #[test]
-fn invalid_index_preview_refuses_to_guess_when_a_database_is_corrupt() {
-    let root = test_root("index-corrupt-database");
-    fs::create_dir_all(root.join("sqlite")).unwrap();
-    fs::write(root.join("sqlite/broken.db"), b"not sqlite").unwrap();
-    fs::write(
-        root.join("session_index.jsonl"),
-        "{\"id\":\"thread-1\",\"thread_name\":\"Maybe live\",\"updated_at\":\"now\"}\n",
-    )
-    .unwrap();
+fn provider_repair_zstd_rollout_and_exact_projection_remapping() {
+    let h = TestCodexHome::new("repair-zstd-proj");
+    let tid = "019f480d-bbc6-7b62-8a46-99597db8a001";
+    let line0 = format!(
+        "{{\"timestamp\":\"2026-10-20T00:00:00Z\",\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\",\"cwd\":\"/work/repo\",\"model_provider\":\"cliproxyapi\"}}}}\n"
+    );
+    let line1 = format!(
+        "{{\"timestamp\":\"2026-10-20T00:00:01Z\",\"ordinal\":1,\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"turn-1\"}}}}\n"
+    );
+    let line2 = format!(
+        "{{\"timestamp\":\"2026-10-20T00:00:02Z\",\"ordinal\":2,\"type\":\"event_msg\",\"payload\":{{\"type\":\"thread_settings_applied\",\"thread_id\":\"{tid}\",\"thread_settings\":{{\"model\":\"gpt-5.4\",\"model_provider_id\":\"cliproxyapi\"}}}}}}\n"
+    );
+    let line3 = format!(
+        "{{\"timestamp\":\"2026-10-20T00:00:03Z\",\"ordinal\":3,\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"turn-1\"}}}}\n"
+    );
+    let orig_plain = format!("{line0}{line1}{line2}{line3}");
+    let turn_start = line0.len() as i64;
+    let turn_end = (line0.len() + line1.len() + line2.len()) as i64;
+    let orig_total = orig_plain.len() as i64;
 
-    let error = preview_session_index_cleanup_from_home(&root).unwrap_err();
-    assert!(error.contains("invalid session record check aborted"));
-    assert!(root.join("session_index.jsonl").is_file());
-    fs::remove_dir_all(root).unwrap();
+    let compressed = encode_rollout_bytes(orig_plain.as_bytes(), true, "test").unwrap();
+    let rel_zst = format!("sessions/2026/10/20/rollout-2026-10-20T00-00-00-{tid}.jsonl.zst");
+    let zst_path = h.write(&rel_zst, &compressed);
+    let stored_jsonl_path = zst_path.to_string_lossy().trim_end_matches(".zst").to_string();
+
+    h.exec(
+        "state_5.sqlite",
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, cwd TEXT, model_provider TEXT, archived INTEGER, has_user_event INTEGER, first_user_message TEXT, updated_at_ms INTEGER);",
+    );
+    h.exec_params(
+        "state_5.sqlite",
+        "INSERT INTO threads VALUES (?1, ?2, 'Test', '/work/repo', 'cliproxyapi', 0, 0, 'Hi', 1000)",
+        (tid, stored_jsonl_path.as_str()),
+    );
+    h.exec(
+        "thread_history_1.sqlite",
+        "CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER NOT NULL, next_rollout_ordinal INTEGER NOT NULL);\n\
+         CREATE TABLE thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, status TEXT NOT NULL, rollout_byte_offset INTEGER, rollout_end_ordinal INTEGER, rollout_end_byte_offset INTEGER, PRIMARY KEY (thread_id, turn_id));\n\
+         CREATE TABLE thread_items (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, item_json TEXT NOT NULL, PRIMARY KEY (thread_id, turn_id, item_id));\n\
+         CREATE TABLE thread_realtime_items (thread_id TEXT NOT NULL, item_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, item_json TEXT NOT NULL, PRIMARY KEY (thread_id, item_id));",
+    );
+    h.exec_params(
+        "thread_history_1.sqlite",
+        "INSERT INTO thread_history_projection_state VALUES (?1, ?2, 4)",
+        (tid, orig_total),
+    );
+    h.exec_params(
+        "thread_history_1.sqlite",
+        "INSERT INTO thread_turns VALUES (?1, 'turn-1', 1, 'completed', ?2, 3, ?3)",
+        (tid, turn_start, turn_end),
+    );
+
+    let res = repair_codex_session_metadata_from_home(&h.root, "cpa-gui", |_| {}).unwrap();
+    assert_eq!(res.changed_rollout_files, 1);
+    assert!(res.warnings.is_empty(), "unexpected warnings: {:?}", res.warnings);
+
+    // Verify zstd rollout decompresses cleanly and shrunk by 8 bytes (2 * ("cliproxyapi" - "cpa-gui")).
+    let raw_after = fs::read(&zst_path).unwrap();
+    assert!(raw_after.starts_with(&crate::rollout::ZSTD_MAGIC));
+    let (plain_after, was_zst) = crate::rollout::decode_rollout_bytes(&raw_after, true, "verify").unwrap();
+    assert!(was_zst);
+    let text_after = String::from_utf8(plain_after).unwrap();
+    assert!(!text_after.contains("cliproxyapi"));
+    assert_eq!(text_after.matches("cpa-gui").count(), 2);
+
+    let new_lines: Vec<&str> = text_after.split_inclusive('\n').collect();
+    let expected_start = new_lines[0].len() as i64;
+    let expected_end = (new_lines[0].len() + new_lines[1].len() + new_lines[2].len()) as i64;
+    let expected_total = text_after.len() as i64;
+    assert_eq!(expected_total, orig_total - 8);
+
+    let cursor: i64 = h.query(
+        "thread_history_1.sqlite",
+        "SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id = ?1",
+        [tid],
+        |r| r.get(0),
+    );
+    let turn_offsets: (i64, i64) = h.query(
+        "thread_history_1.sqlite",
+        "SELECT rollout_byte_offset, rollout_end_byte_offset FROM thread_turns WHERE thread_id = ?1 AND turn_id = 'turn-1'",
+        [tid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    );
+    assert_eq!(cursor, expected_total);
+    assert_eq!(turn_offsets, (expected_start, expected_end));
+
+    let backup_dir = PathBuf::from(res.backup_path.expect("backup created"));
+    let hist_backup_path = backup_dir.join("thread-history-rows.json");
+    assert!(hist_backup_path.is_file());
+    let hist_backup: Value = serde_json::from_str(&fs::read_to_string(&hist_backup_path).unwrap()).unwrap();
+    assert_eq!(hist_backup[0]["mode"], json!("offset"));
+    assert!(hist_backup[0]["tables"].get("thread_items").is_none());
+    assert!(backup_dir.join("databases/state_5.sqlite").is_file());
+
+    // Second run is a clean no-op.
+    let res2 = repair_codex_session_metadata_from_home(&h.root, "cpa-gui", |_| {}).unwrap();
+    assert_eq!((res2.changed_rollout_files, res2.sqlite_rows_updated, res2.backup_path), (0, 0, None));
+}
+
+#[test]
+fn provider_repair_heals_shrunk_projection_and_protects_history_base_ancestors() {
+    let h = TestCodexHome::new("repair-shrunk-ancestor");
+    let shrunk_id = "019f480d-bbc6-7b62-8a46-99597db8b001";
+    let logical_id = "019f480d-bbc6-7b62-8a46-99597db8b002";
+    let physical_id = "019f480d-bbc6-7b62-8a46-99597db8b003";
+
+    // 1. Pre-existing shrunk rollout (already on cpa-gui, but projection cursor > file len).
+    let shrunk_plain = format!(
+        "{{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{shrunk_id}\",\"model_provider\":\"cpa-gui\"}}}}\n"
+    );
+    h.write(
+        &format!("sessions/rollout-2026-10-20T00-00-00-{shrunk_id}.jsonl.zst"),
+        encode_rollout_bytes(shrunk_plain.as_bytes(), true, "test").unwrap(),
+    );
+
+    // 2. Reverted thread: ancestor + head referencing ancestor via history_base.thread_id.
+    let anc_plain = format!(
+        "{{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{logical_id}\",\"model_provider\":\"cliproxyapi\"}}}}\n"
+    );
+    let anc_bytes = encode_rollout_bytes(anc_plain.as_bytes(), true, "test").unwrap();
+    let anc_path = h.write(
+        &format!("sessions/rollout-2026-10-20T00-00-01-{logical_id}.jsonl.zst"),
+        &anc_bytes,
+    );
+    let head_plain = format!(
+        "{{\"ordinal\":0,\"type\":\"session_meta\",\"payload\":{{\"id\":\"{logical_id}\",\"model_provider\":\"cliproxyapi\",\"history_base\":{{\"thread_id\":\"{logical_id}\",\"end_ordinal_exclusive\":1,\"end_byte_offset\":{}}}}}}}\n",
+        anc_plain.len()
+    );
+    let head_path = h.write(
+        &format!("sessions/rollout-2026-10-20T00-00-02-{logical_id}_{physical_id}.jsonl.zst"),
+        encode_rollout_bytes(head_plain.as_bytes(), true, "test").unwrap(),
+    );
+
+    h.exec(
+        "thread_history_1.sqlite",
+        "CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER NOT NULL, next_rollout_ordinal INTEGER NOT NULL);\n\
+         CREATE TABLE thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, status TEXT NOT NULL, rollout_byte_offset INTEGER, rollout_end_ordinal INTEGER, rollout_end_byte_offset INTEGER, PRIMARY KEY (thread_id, turn_id));\n\
+         CREATE TABLE thread_items (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, item_json TEXT NOT NULL, PRIMARY KEY (thread_id, turn_id, item_id));\n\
+         CREATE TABLE thread_realtime_items (thread_id TEXT NOT NULL, item_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, item_json TEXT NOT NULL, PRIMARY KEY (thread_id, item_id));",
+    );
+    h.exec_params(
+        "thread_history_1.sqlite",
+        "INSERT INTO thread_history_projection_state VALUES (?1, ?2, 1)",
+        (shrunk_id, (shrunk_plain.len() + 50) as i64),
+    );
+    h.exec_params(
+        "thread_history_1.sqlite",
+        "INSERT INTO thread_items VALUES (?1, 't1', 'i1', 0, '{}')",
+        [shrunk_id],
+    );
+    h.exec_params(
+        "thread_history_1.sqlite",
+        "INSERT INTO thread_history_projection_state VALUES (?1, ?2, 1)",
+        (physical_id, head_plain.len() as i64),
+    );
+
+    let res = repair_codex_session_metadata_from_home(&h.root, "cpa-gui", |_| {}).unwrap();
+    // Only the head rollout is rewritten; ancestor is strictly preserved untouched!
+    assert_eq!(res.changed_rollout_files, 1);
+    assert_eq!(fs::read(&anc_path).unwrap(), anc_bytes);
+
+    let (head_after, _) = crate::rollout::decode_rollout_bytes(&fs::read(&head_path).unwrap(), true, "verify").unwrap();
+    let head_text = String::from_utf8(head_after).unwrap();
+    assert!(head_text.contains("\"model_provider\":\"cpa-gui\""));
+
+    // Pre-existing shrunk projection rows were cleared so Codex cleanly re-projects.
+    assert_eq!(
+        h.query::<i64>(
+            "thread_history_1.sqlite",
+            "SELECT COUNT(*) FROM thread_history_projection_state WHERE thread_id = ?1",
+            [shrunk_id],
+            |r| r.get(0),
+        ),
+        0
+    );
+    assert_eq!(
+        h.query::<i64>(
+            "thread_history_1.sqlite",
+            "SELECT COUNT(*) FROM thread_items WHERE thread_id = ?1",
+            [shrunk_id],
+            |r| r.get(0),
+        ),
+        0
+    );
+    // Physical head projection offset was updated to match rewritten head byte length.
+    assert_eq!(
+        h.query::<i64>(
+            "thread_history_1.sqlite",
+            "SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id = ?1",
+            [physical_id],
+            |r| r.get(0),
+        ),
+        head_text.len() as i64
+    );
+}
+
+#[test]
+fn provider_repair_reconciles_threads_subagents_catalog_and_global_state() {
+    let h = TestCodexHome::new("repair-full-reconcile");
+    // UTF-8 BOM in global state + extended projectless keys + Windows verbatim paths + project IDs.
+    let global_state = concat!(
+        "\u{feff}{",
+        "\"projectless-thread-ids\":[\"projless-1\"],",
+        "\"electron-owner-value:projectless-thread-ids:acct1\":[\"projless-2\"],",
+        "\"thread-projectless-output-directories\":{\"projless-3\":\"/tmp/out\"},",
+        "\"electron-saved-workspace-roots\":[\"\\\\\\\\?\\\\C:\\\\Users\\\\dev\\\\repo\\\\\",\"C:\\\\Users\\\\dev\\\\repo\"],",
+        "\"active-workspace-roots\":\"\\\\\\\\?\\\\C:\\\\Users\\\\dev\\\\repo\\\\\",",
+        "\"project-order\":[\"proj-CaseSensitive-ID\",\"\\\\\\\\?\\\\C:\\\\Users\\\\dev\\\\repo\\\\\"],",
+        "\"electron-workspace-root-labels\":{\"\\\\\\\\?\\\\C:\\\\Users\\\\dev\\\\repo\\\\\":\"My Repo\"},",
+        "\"open-in-target-preferences\":{\"perPath\":{\"\\\\\\\\?\\\\C:\\\\Users\\\\dev\\\\repo\\\\\":\"vscode\"}}",
+        "}"
+    );
+    h.write(".codex-global-state.json", global_state);
+
+    let root_rollout = h.write(
+        "sessions/rollout-root.jsonl",
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"root-1\",\"cwd\":\"\\\\\\\\?\\\\C:\\\\Users\\\\dev\\\\repo\\\\\",\"model_provider\":\"openai\"}}\n",
+    );
+    h.write(
+        "sessions/rollout-projless2.jsonl",
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"projless-2\",\"cwd\":\"C:\\\\new\",\"model_provider\":\"cpa-gui\"}}\n",
+    );
+    h.write(
+        "sessions/rollout-subagent.jsonl",
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sub-1\",\"source\":{\"subagent\":\"review\"},\"model_provider\":\"openai\"}}\n",
+    );
+
+    h.exec(
+        "state_6.sqlite",
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, source TEXT, model_provider TEXT, cwd TEXT, title TEXT, archived INTEGER, has_user_event INTEGER, first_user_message TEXT, thread_source TEXT, preview TEXT, recency_at INTEGER);\n\
+         CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);\n\
+         INSERT INTO thread_spawn_edges VALUES ('root-1', 'child-edge-1');",
+    );
+    h.exec_params(
+        "state_6.sqlite",
+        "INSERT INTO threads VALUES ('root-1', ?1, 100, 200, 'vscode', 'openai', '\\\\?\\C:\\Users\\dev\\repo\\', '', 0, 0, 'Fix sync bug', '', '', 180)",
+        [root_rollout.to_string_lossy().as_ref()],
+    );
+    h.exec(
+        "state_6.sqlite",
+        "INSERT INTO threads VALUES ('projless-2', '', 100, 150, 'vscode', 'cpa-gui', 'C:\\keep', 'Keep', 0, 1, 'Hi', 'user', 'Hi', 150);\n\
+         INSERT INTO threads VALUES ('exec-batch-1', '', 100, 155, 'exec', 'openai', 'C:\\Users\\dev\\repo', 'Batch', 0, 1, 'Run', 'user', 'Run', 155);\n\
+         INSERT INTO threads VALUES ('archived-1', '', 100, 156, 'vscode', 'openai', 'C:\\Users\\dev\\repo', 'Old', 1, 1, 'Old', 'user', 'Old', 156);\n\
+         INSERT INTO threads VALUES ('sub-1', '', 100, 160, '{\"subagent\":\"review\"}', 'openai', 'C:\\Users\\dev\\repo', 'Review', 0, 0, 'Sub', 'subagent', '', 160);\n\
+         INSERT INTO threads VALUES ('child-edge-1', '', 100, 170, 'cli', 'openai', 'C:\\Users\\dev\\repo', 'Spawned', 0, 0, 'Child', '', '', 170);",
+    );
+
+    // Catalog-only database (no `inbox_items` table!) to verify catalog discovery + full reconciliation.
+    h.exec(
+        "sqlite/codex.db",
+        "CREATE TABLE local_thread_catalog_hosts (host_id TEXT PRIMARY KEY, host_kind TEXT NOT NULL);\n\
+         CREATE TABLE local_thread_catalog_metadata (id INTEGER PRIMARY KEY, catalog_revision INTEGER NOT NULL);\n\
+         CREATE TABLE local_thread_catalog_sync_state (host_id TEXT PRIMARY KEY, watermark_updated_at REAL, initial_build_complete INTEGER, observation_sequence INTEGER, last_full_reconciled_at INTEGER);\n\
+         CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, display_title TEXT, source_created_at REAL, source_updated_at REAL, cwd TEXT, source_kind TEXT, source_detail TEXT, model_provider TEXT, git_branch TEXT, observation_sequence INTEGER, missing_candidate INTEGER, thread_source TEXT, source_recency_at REAL, pending_observed_title INTEGER, project_id TEXT, PRIMARY KEY (host_id, thread_id));\n\
+         INSERT INTO local_thread_catalog_hosts VALUES ('local', 'local'), ('ssh:box', 'ssh');\n\
+         INSERT INTO local_thread_catalog_metadata VALUES (1, 5);\n\
+         INSERT INTO local_thread_catalog_sync_state VALUES ('local', 50.0, 0, 1, 0);\n\
+         INSERT INTO local_thread_catalog VALUES ('local', 'sub-1', 'Review', 100, 160, 'C:\\Users\\dev\\repo', 'subagent', '', 'openai', NULL, 1, 0, 'subagent', 160, 0, NULL);\n\
+         INSERT INTO local_thread_catalog VALUES ('local', 'projless-2', 'Keep', 100, 150, '\\\\?\\C:\\Users\\dev\\repo\\', 'vscode', 'vscode', 'openai', NULL, 2, 1, 'user', 150, 0, NULL);\n\
+         INSERT INTO local_thread_catalog VALUES ('ssh:box', 'remote-1', 'Remote', 100, 150, '/srv', 'cli', 'cli', 'openai', NULL, 3, 0, 'user', 150, 0, NULL);",
+    );
+
+    let res = repair_codex_session_metadata_from_home(&h.root, "cpa-gui", |_| {}).unwrap();
+    // Only root-1 rollout changed (sub-1 subagent rollout untouched).
+    assert_eq!(res.changed_rollout_files, 1);
+
+    // Root thread fully repaired; backslashes preserved on Windows path.
+    let root_row: (String, i64, String, String, String) = h.query(
+        "state_6.sqlite",
+        "SELECT model_provider, has_user_event, thread_source, preview, cwd FROM threads WHERE id = 'root-1'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    );
+    assert_eq!(
+        root_row,
+        (
+            "cpa-gui".into(),
+            1,
+            "user".into(),
+            "Fix sync bug".into(),
+            r"C:\Users\dev\repo".into()
+        )
+    );
+
+    // Extended owner-scoped projectless thread kept its original cwd.
+    let projless_cwd: String = h.query(
+        "state_6.sqlite",
+        "SELECT cwd FROM threads WHERE id = 'projless-2'",
+        [],
+        |r| r.get(0),
+    );
+    assert_eq!(projless_cwd, r"C:\keep");
+
+    // Non-root threads excluded from repair.
+    let sub_mp: String = h.query("state_6.sqlite", "SELECT model_provider FROM threads WHERE id = 'sub-1'", [], |r| r.get(0));
+    let child_mp: String = h.query("state_6.sqlite", "SELECT model_provider FROM threads WHERE id = 'child-edge-1'", [], |r| r.get(0));
+    assert_eq!((sub_mp.as_str(), child_mp.as_str()), ("openai", "openai"));
+
+    // Catalog reconciled: sub-1 removed, projless-2 updated + missing_candidate cleared + cwd normalized,
+    // root-1 backfilled, headless exec & archived threads NOT backfilled into active catalog,
+    // ssh:box untouched, revision incremented, sync_state updated.
+    for excluded in ["sub-1", "exec-batch-1", "archived-1"] {
+        assert!(
+            h.query_opt::<String>(
+                "sqlite/codex.db",
+                "SELECT thread_id FROM local_thread_catalog WHERE host_id = 'local' AND thread_id = ?1",
+                [excluded],
+                |r| r.get(0),
+            )
+            .is_none(),
+            "thread {excluded} should not appear in local_thread_catalog"
+        );
+    }
+    let projless_cat: (String, i64, String) = h.query(
+        "sqlite/codex.db",
+        "SELECT model_provider, missing_candidate, cwd FROM local_thread_catalog WHERE host_id = 'local' AND thread_id = 'projless-2'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    );
+    assert_eq!(projless_cat, ("cpa-gui".into(), 0, r"C:\Users\dev\repo".into()));
+    let backfilled: (String, String, f64) = h.query(
+        "sqlite/codex.db",
+        "SELECT display_title, model_provider, source_recency_at FROM local_thread_catalog WHERE host_id = 'local' AND thread_id = 'root-1'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    );
+    assert_eq!(backfilled, ("Fix sync bug".into(), "cpa-gui".into(), 180.0));
+    let remote_mp: String = h.query(
+        "sqlite/codex.db",
+        "SELECT model_provider FROM local_thread_catalog WHERE host_id = 'ssh:box' AND thread_id = 'remote-1'",
+        [],
+        |r| r.get(0),
+    );
+    assert_eq!(remote_mp, "openai");
+    let revision: i64 = h.query(
+        "sqlite/codex.db",
+        "SELECT catalog_revision FROM local_thread_catalog_metadata WHERE id = 1",
+        [],
+        |r| r.get(0),
+    );
+    assert!(revision > 5);
+    let sync_complete: i64 = h.query(
+        "sqlite/codex.db",
+        "SELECT initial_build_complete FROM local_thread_catalog_sync_state WHERE host_id = 'local'",
+        [],
+        |r| r.get(0),
+    );
+    assert_eq!(sync_complete, 1);
+
+    // Global state workspace paths normalized without altering project ID casing.
+    let gs_after: Value = serde_json::from_str(&fs::read_to_string(h.path(".codex-global-state.json")).unwrap()).unwrap();
+    assert_eq!(gs_after["electron-saved-workspace-roots"], json!([r"C:\Users\dev\repo"]));
+    assert_eq!(gs_after["active-workspace-roots"], json!(r"C:\Users\dev\repo"));
+    assert_eq!(gs_after["project-order"], json!(["proj-CaseSensitive-ID", r"C:\Users\dev\repo"]));
+    assert_eq!(gs_after["electron-workspace-root-labels"][r"C:\Users\dev\repo"], json!("My Repo"));
+    assert_eq!(gs_after["open-in-target-preferences"]["perPath"][r"C:\Users\dev\repo"], json!("vscode"));
+}
+
+#[test]
+fn provider_repair_tolerates_bom_utf16_malformed_projects_corrupt_db_non_utf8_and_writer_lock() {
+    // 1. UTF-8 BOM + malformed [projects.*] section in config.toml.
+    let h_cfg = TestCodexHome::new("config-tolerant");
+    h_cfg.write(
+        "config.toml",
+        "\u{feff}model_provider = \"cpa-gui\"\n[projects.\"C:\\bad\\escape\"]\ntrust_level = \"trusted\"\n",
+    );
+    assert_eq!(resolve_current_codex_provider(&h_cfg.root).unwrap(), "cpa-gui");
+
+    // 2. UTF-16 LE BOM in config.toml.
+    let h_utf16 = TestCodexHome::new("config-utf16");
+    let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+    for unit in "model_provider = \"cpa-alt\"\n".encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    h_utf16.write("config.toml", &utf16_bytes);
+    assert_eq!(resolve_current_codex_provider(&h_utf16.root).unwrap(), "cpa-alt");
+
+    // 3. Corrupt SQLite DB, binary non-UTF-8 rollout, malformed global state, and active writer lock.
+    let h = TestCodexHome::new("repair-resilience");
+    h.write(".codex-global-state.json", "{ broken json");
+    h.write("sqlite/corrupt.db", b"definitely not a sqlite database");
+    h.write("sessions/rollout-binary.jsonl", b"\x80\x81\xfe\xffbinary\n");
+    let ok_rollout = h.write(
+        "sessions/rollout-ok.jsonl",
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-ok\",\"model_provider\":\"openai\"}}\n",
+    );
+    let locked_id = "019f480d-bbc6-7b62-8a46-99597db8c001";
+    let locked_rollout = h.write(
+        &format!("sessions/rollout-2026-{locked_id}.jsonl"),
+        &format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{locked_id}\",\"model_provider\":\"openai\"}}}}\n"),
+    );
+    h.seed_threads_db(&ok_rollout);
+
+    // Hold advisory lock on `thread-writer-locks/{locked_id}.lock`.
+    let lock_path = h.write(&format!("thread-writer-locks/{locked_id}.lock"), b"");
+    let lock_file = fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+    lock_file.try_lock().unwrap();
+
+    let res = repair_codex_session_metadata_from_home(&h.root, "cpa-gui", |_| {}).unwrap();
+    drop(lock_file);
+
+    assert_eq!(res.changed_rollout_files, 1);
+    assert!(fs::read_to_string(&ok_rollout).unwrap().contains("cpa-gui"));
+    assert!(fs::read_to_string(&locked_rollout).unwrap().contains("openai"));
+    assert_eq!(res.skipped_locked_files, vec![locked_rollout.to_string_lossy().to_string()]);
+    assert!(res.warnings.iter().any(|w| w.contains("non-UTF-8")));
+    assert!(res.warnings.iter().any(|w| w.contains("global state")));
+    assert!(res.warnings.iter().any(|w| w.contains("corrupt.db")));
+}
+
+#[test]
+fn zstd_rollouts_work_across_list_delete_index_cleanup_and_workspace_normalization() {
+    assert_eq!(normalize_workspace_path(r"\\?\C:\Users\dev\repo\").as_deref(), Some(r"C:\Users\dev\repo"));
+    assert_eq!(normalize_workspace_path(r"\\?\C:\").as_deref(), Some(r"C:\"));
+    assert_eq!(normalize_workspace_path(r"\\?\UNC\srv\share\dir\").as_deref(), Some(r"\\srv\share\dir"));
+    assert_eq!(normalize_workspace_path("/home/user/repo").as_deref(), Some("/home/user/repo"));
+
+    let h = TestCodexHome::new("zstd-lifecycle");
+    let live_logical = "019f480d-bbc6-7b62-8a46-99597db8d001";
+    let live_physical = "019f480d-bbc6-7b62-8a46-99597db8d002";
+    let delete_id = "019f480d-bbc6-7b62-8a46-99597db8d003";
+    let stale_id = "019f480d-bbc6-7b62-8a46-99597db8d004";
+
+    let live_plain = format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{live_logical}\",\"model_provider\":\"cpa-gui\"}}}}\n");
+    h.write(
+        &format!("sessions/2026/10/20/rollout-2026-10-20T00-00-00-{live_logical}_{live_physical}.jsonl.zst"),
+        encode_rollout_bytes(live_plain.as_bytes(), true, "test").unwrap(),
+    );
+    let del_zst = h.write(
+        &format!("sessions/2026/10/20/rollout-2026-10-20T00-00-01-{delete_id}.jsonl.zst"),
+        encode_rollout_bytes(b"{}\n", true, "test").unwrap(),
+    );
+    let stored_del_path = del_zst.to_string_lossy().trim_end_matches(".zst").to_string();
+    h.exec(
+        "state_5.sqlite",
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, title TEXT, cwd TEXT, model_provider TEXT, archived INTEGER, updated_at_ms INTEGER);",
+    );
+    h.exec_params(
+        "state_5.sqlite",
+        "INSERT INTO threads VALUES (?1, ?2, 'Delete me', '/work', 'cpa-gui', 0, 500)",
+        (delete_id, stored_del_path.as_str()),
+    );
+
+    h.write(
+        "session_index.jsonl",
+        format!(
+            "{}\n{}\n",
+            json!({"id": live_logical, "thread_name": "Reverted live", "updated_at": "2026-10-20T00:00:00Z"}),
+            json!({"id": stale_id, "thread_name": "Stale", "updated_at": "2026-10-20T00:00:00Z"}),
+        ),
+    );
+
+    // Listing discovers unindexed `.jsonl.zst` rollouts.
+    let page = list_codex_sessions_from_home(&h.root, 0, 50).unwrap();
+    assert_eq!(page.total_count, 2);
+
+    // Index cleanup recognizes `<logical>_<physical>.jsonl.zst` as live and only flags `stale_id`.
+    let preview = preview_session_index_cleanup_from_home(&h.root).unwrap();
+    assert_eq!(preview.candidates.len(), 1);
+    assert_eq!(preview.candidates[0].id, stale_id);
+
+    // Deleting a thread whose `rollout_path` ends in `.jsonl` backs up and removes its `.jsonl.zst` file on disk.
+    let del_res = delete_codex_sessions_from_home(&h.root, vec![delete_id.into()], false).unwrap();
+    assert_eq!(del_res.deleted_count, 1);
+    assert_eq!(del_res.results[0].status, "deleted");
+    assert!(!del_zst.exists());
 }

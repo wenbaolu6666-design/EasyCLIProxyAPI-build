@@ -29,7 +29,7 @@ default-members = ["."]
 
 [workspace.package]
 # Single source of truth for the app & workspace version.
-version = "0.3.134"
+version = "0.3.135"
 edition = "2021"
 authors = ["lzt404"]
 
@@ -101,6 +101,40 @@ zstd = "0.13"
 debug = "line-tables-only"
 
 [profile.dev.package.brotli]
+opt-level = 3
+
+# Optimize hot crypto primitives in dev/test builds so PBKDF2 / AES-GCM / SHA-256 tests run >3x faster.
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.cbc]
+opt-level = 3
+[profile.dev.package.cipher]
+opt-level = 3
+[profile.dev.package.crypto-common]
+opt-level = 3
+[profile.dev.package.ctr]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.hkdf]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.ring]
+opt-level = 3
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.sha1]
+opt-level = 3
+[profile.dev.package.sha2]
 opt-level = 3
 
 [profile.release]

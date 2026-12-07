@@ -1,227 +1,94 @@
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{
-    env_path, local_from_epoch_ms, record_sample, sample_time, sanitize_model_name, FileDelta,
-    UsageCounter, MAX_JSON_LINE_BYTES,
-};
+use super::{env_path, for_each_jsonl_value, has_ext, record_sample, sample_time, sanitize_opt, FileDelta, UsageCounter};
 
-pub(super) fn discover_files(home: &Path) -> Vec<PathBuf> {
-    let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
-    if let Some(custom) = env_path("WORKBUDDY_CONFIG_DIR") {
-        roots.insert(custom.join("projects"));
-    }
-    roots.insert(home.join(".workbuddy-ai").join("projects"));
-    roots.insert(home.join(".workbuddy").join("projects"));
-
+fn discover_buddy_roots(home: &Path, defaults: &[&str], env_key: &str) -> Vec<PathBuf> {
+    let mut roots: BTreeSet<PathBuf> = defaults.iter().map(|s| home.join(s)).collect();
+    if let Some(custom) = env_path(env_key) { roots.insert(custom.join("projects")); }
     let mut files = Vec::new();
     for projects in roots {
-        collect_buddy_project_files(&projects, &mut files);
-    }
-    files
-}
-
-/// Shared layout for WorkBuddy and CodeBuddy:
-/// `projects/<cwd>/<session>.jsonl` and `projects/<cwd>/<session>/subagents/*.jsonl`.
-pub(super) fn collect_buddy_project_files(projects: &Path, files: &mut Vec<PathBuf>) {
-    let Ok(project_entries) = fs::read_dir(projects) else {
-        return;
-    };
-    for project in project_entries.flatten() {
-        let project_path = project.path();
-        if !project_path.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&project_path) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
-            {
-                files.push(path);
-            } else if path.is_dir() {
-                let subagents = path.join("subagents");
-                if let Ok(sub_entries) = fs::read_dir(&subagents) {
-                    for sub in sub_entries.flatten() {
-                        let sp = sub.path();
-                        if sp.is_file()
-                            && sp
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
-                        {
-                            files.push(sp);
-                        }
+        let Ok(project_entries) = fs::read_dir(&projects) else { continue };
+        for proj in project_entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            let Ok(entries) = fs::read_dir(&proj) else { continue };
+            for path in entries.flatten().map(|e| e.path()) {
+                if path.is_file() && has_ext(&path, "jsonl") {
+                    files.push(path);
+                } else if path.is_dir() {
+                    if let Ok(subs) = fs::read_dir(path.join("subagents")) {
+                        files.extend(subs.flatten().map(|e| e.path()).filter(|p| p.is_file() && has_ext(p, "jsonl")));
                     }
                 }
             }
         }
     }
+    files
 }
 
-pub(super) fn strip_custom_prefix(model: &str) -> &str {
-    match model.split_once(':') {
-        Some((prefix, id)) if prefix.starts_with("custom-") && !id.trim().is_empty() => id.trim(),
-        _ => model,
-    }
+pub(super) fn discover_workbuddy_files(home: &Path) -> Vec<PathBuf> {
+    discover_buddy_roots(home, &[".workbuddy-ai/projects", ".workbuddy/projects"], "WORKBUDDY_CONFIG_DIR")
 }
 
-fn ptr_u64(value: &Value, pointer: &str) -> u64 {
-    value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0)
+pub(super) fn discover_codebuddy_files(home: &Path) -> Vec<PathBuf> {
+    discover_buddy_roots(home, &[".codebuddy/projects"], "CODEBUDDY_CONFIG_DIR")
 }
 
-/// Extracts fresh-input normalized counters from `providerData.rawUsage`
-/// (with optional fallback to normalized `providerData.usage`).
-/// Note: `rawUsage.credit` is platform credit rather than USD and is ignored.
-pub(super) fn extract_buddy_tokens(provider_data: &Value) -> Option<UsageCounter> {
-    if let Some(raw) = provider_data.get("rawUsage").filter(|v| v.is_object()) {
+fn ptr_u64(value: &Value, pointer: &str) -> u64 { value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0) }
+
+fn extract_buddy_tokens(pd: &Value) -> Option<UsageCounter> {
+    if let Some(raw) = pd.get("rawUsage").filter(|v| v.is_object()) {
         let prompt = ptr_u64(raw, "/prompt_tokens").max(ptr_u64(raw, "/input_tokens"));
-        let cache_read = [
-            "/prompt_cache_hit_tokens",
-            "/cache_read_input_tokens",
-            "/cached_tokens",
-            "/prompt_tokens_details/cached_tokens",
-        ]
-        .iter()
-        .map(|p| ptr_u64(raw, p))
-        .max()
-        .unwrap_or(0);
-        let cache_write = ptr_u64(raw, "/prompt_cache_write_tokens")
-            .max(ptr_u64(raw, "/cache_creation_input_tokens"));
+        let cache_read = ["/prompt_cache_hit_tokens", "/cache_read_input_tokens", "/cached_tokens", "/prompt_tokens_details/cached_tokens"]
+            .iter().map(|p| ptr_u64(raw, p)).max().unwrap_or(0).min(prompt);
+        let cache_write = ptr_u64(raw, "/prompt_cache_write_tokens").max(ptr_u64(raw, "/cache_creation_input_tokens")).min(prompt.saturating_sub(cache_read));
         let output = ptr_u64(raw, "/completion_tokens").max(ptr_u64(raw, "/output_tokens"));
-        let reasoning = ptr_u64(raw, "/completion_thinking_tokens")
-            .max(ptr_u64(raw, "/completion_tokens_details/reasoning_tokens"));
-
-        let cr = cache_read.min(prompt);
-        let cw = cache_write.min(prompt.saturating_sub(cr));
-        let fresh_input = prompt.saturating_sub(cr).saturating_sub(cw);
-        let total = fresh_input
-            .saturating_add(output)
-            .saturating_add(cr)
-            .saturating_add(cw);
-        if total == 0 {
-            return None;
-        }
-        return Some(UsageCounter {
-            input_tokens: fresh_input,
-            output_tokens: output,
-            cache_creation_tokens: cw,
-            cache_creation_1h_tokens: 0,
-            cache_read_tokens: cr,
-            reasoning_tokens: reasoning,
-            total_tokens: total,
-            cost_usd: 0.0,
-            reported_cost_usd: 0.0,
-            reported_samples: 0,
-            samples: 1,
-        });
+        let reasoning = ptr_u64(raw, "/completion_thinking_tokens").max(ptr_u64(raw, "/completion_tokens_details/reasoning_tokens"));
+        return UsageCounter::new(prompt.saturating_sub(cache_read).saturating_sub(cache_write), output, cache_read, cache_write, reasoning);
     }
-
-    let usage = provider_data.get("usage").filter(|v| v.is_object())?;
+    let usage = pd.get("usage").filter(|v| v.is_object())?;
     let prompt = ptr_u64(usage, "/inputTokens");
-    let cache_read: u64 = usage
-        .get("inputTokensDetails")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|d| ptr_u64(d, "/cached_tokens"))
-        .sum();
-    let reasoning: u64 = usage
-        .get("outputTokensDetails")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|d| ptr_u64(d, "/reasoning_tokens"))
-        .sum();
-    let output = ptr_u64(usage, "/outputTokens");
-    let cr = cache_read.min(prompt);
-    let fresh_input = prompt.saturating_sub(cr);
-    let total = fresh_input.saturating_add(output).saturating_add(cr);
-    if total == 0 {
-        return None;
-    }
-    Some(UsageCounter {
-        input_tokens: fresh_input,
-        output_tokens: output,
-        cache_creation_tokens: 0,
-        cache_creation_1h_tokens: 0,
-        cache_read_tokens: cr,
-        reasoning_tokens: reasoning,
-        total_tokens: total,
-        cost_usd: 0.0,
-        reported_cost_usd: 0.0,
-        reported_samples: 0,
-        samples: 1,
+    let sum_detail = |k: &str, ptr: &str| usage.get(k).and_then(Value::as_array).into_iter().flatten().map(|d| ptr_u64(d, ptr)).sum::<u64>();
+    let cache_read = sum_detail("inputTokensDetails", "/cached_tokens").min(prompt);
+    UsageCounter::new(prompt.saturating_sub(cache_read), ptr_u64(usage, "/outputTokens"), cache_read, 0, sum_detail("outputTokensDetails", "/reasoning_tokens"))
+}
+
+fn extract_buddy_model(pd: &Value) -> Option<String> {
+    ["requestModelId", "model"].iter().find_map(|k| pd.get(*k).and_then(Value::as_str)).and_then(|raw| {
+        let t = raw.trim();
+        let stripped = match t.split_once(':') { Some((p, id)) if p.starts_with("custom-") && !id.trim().is_empty() => id.trim(), _ => t };
+        sanitize_opt(stripped)
     })
 }
 
-pub(super) fn extract_buddy_model(provider_data: &Value) -> Option<String> {
-    ["requestModelId", "model"]
-        .iter()
-        .find_map(|key| provider_data.get(*key).and_then(Value::as_str))
-        .map(|raw| sanitize_model_name(strip_custom_prefix(raw.trim())))
-        .filter(|m| !m.is_empty())
+pub(super) fn read_workbuddy_file(path: &Path, delta: &mut FileDelta) -> Result<(), ()> {
+    let mut seen = HashSet::new();
+    for_each_jsonl_value(path, &[b"providerData"], |_, rec| {
+        if rec["role"] == "user" || rec["type"] == "user" { return; }
+        let Some(pd) = rec.get("providerData").filter(|p| p.get("rawUsage").is_some_and(Value::is_object)) else { return };
+        let Some(counter) = extract_buddy_tokens(pd) else { return };
+        if let Some(id) = rec["id"].as_str().filter(|s| !s.is_empty()) { if !seen.insert(id.to_string()) { return; } }
+        if let Some(time) = sample_time(&rec, path) { record_sample(delta, time, extract_buddy_model(pd), counter); }
+    })
 }
 
-pub(super) fn read_file(path: &Path, delta: &mut FileDelta) -> Result<(), ()> {
-    let file = File::open(path).map_err(|_| ())?;
-    let mut reader = BufReader::new(file);
-    let mut buffer = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-
-    loop {
-        buffer.clear();
-        let bytes = reader.read_until(b'\n', &mut buffer).map_err(|_| ())?;
-        if bytes == 0 {
-            break;
+pub(super) fn read_codebuddy_file(path: &Path, delta: &mut FileDelta) -> Result<(), ()> {
+    let mut seen = HashSet::new();
+    for_each_jsonl_value(path, &[b"providerData"], |_, rec| {
+        match rec["type"].as_str() {
+            Some("message") if rec["role"] == "assistant" => {}
+            Some("function_call") => {}
+            _ => return,
         }
-        if buffer.len() > MAX_JSON_LINE_BYTES {
-            continue;
-        }
-        let Ok(record) = serde_json::from_slice::<Value>(&buffer) else {
-            continue;
+        let Some(pd) = rec.get("providerData") else { return };
+        let Some(counter) = extract_buddy_tokens(pd) else { return };
+        let session = rec["sessionId"].as_str().unwrap_or("unknown");
+        let dedup = match (pd["messageId"].as_str().filter(|s| !s.is_empty()), pd["stepSeq"].as_i64()) {
+            (Some(mid), Some(seq)) => format!("{session}:{mid}:{seq}"),
+            _ => rec["id"].as_str().filter(|s| !s.is_empty()).map_or_else(String::new, |id| format!("{session}:{id}")),
         };
-        if record.get("role").and_then(Value::as_str) == Some("user")
-            || record.get("type").and_then(Value::as_str) == Some("user")
-        {
-            continue;
-        }
-        let Some(provider_data) = record.get("providerData") else {
-            continue;
-        };
-        if !provider_data.get("rawUsage").is_some_and(Value::is_object) {
-            continue;
-        }
-        let Some(counter) = extract_buddy_tokens(provider_data) else {
-            continue;
-        };
-        if let Some(id) = record
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            if !seen_ids.insert(id.to_string()) {
-                continue;
-            }
-        }
-        let time = record
-            .get("timestamp")
-            .and_then(Value::as_i64)
-            .and_then(local_from_epoch_ms)
-            .or_else(|| sample_time(&record, path));
-        let Some(time) = time else {
-            continue;
-        };
-        let model = extract_buddy_model(provider_data);
-        record_sample(delta, time, model, counter);
-    }
-    Ok(())
+        if !dedup.is_empty() && !seen.insert(dedup) { return; }
+        if let Some(time) = sample_time(&rec, path) { record_sample(delta, time, extract_buddy_model(pd), counter); }
+    })
 }
