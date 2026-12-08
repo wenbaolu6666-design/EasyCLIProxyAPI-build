@@ -1,5 +1,5 @@
 use crate::snapshot::normalize_pre_catalog_model;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
 use rusqlite::params;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -181,9 +181,7 @@ fn boundary(naive: chrono::NaiveDateTime) -> DateTime<Local> {
         .single()
         .or_else(|| Local.from_local_datetime(&naive).earliest())
         .or_else(|| Local.from_local_datetime(&naive).latest())
-        .unwrap_or_else(|| {
-            DateTime::<Local>::from_naive_utc_and_offset(naive, Local::now().offset())
-        })
+        .unwrap_or_else(|| naive.and_utc().with_timezone(&Local))
 }
 
 fn midnight(date: NaiveDate) -> DateTime<Local> {
@@ -194,7 +192,7 @@ fn period_range(
     period: &str,
     now: DateTime<Local>,
 ) -> Result<(i64, i64, DateTime<Local>, DateTime<Local>, bool), String> {
-    let today = midnight(now.date());
+    let today = midnight(now.date_naive());
     let (start, end, closed) = match period {
         "today" => (today, now, false),
         "yesterday" => (today - Duration::days(1), today, true),
