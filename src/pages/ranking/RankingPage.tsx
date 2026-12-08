@@ -404,7 +404,7 @@ export function RankingPage() {
           ) : !leaderboard ? (
             <div className="ranking-board-skeleton" aria-busy="true" aria-label={t('common.loading')}><div className="ranking-loading-placeholder is-head" /><div className="ranking-loading-placeholder is-tall" /></div>
           ) : (
-            <div className="ranking-board-body" data-fetching={boardLoading || localMetricsLoading ? 'true' : undefined}>
+            <div className="ranking-board-body" data-fetching={boardLoading ? 'true' : undefined}>
               {boardError ? <RankingErrorNotice tone="warn" title={t('ranking.table.load_error_title')} actionLabel={t('ranking.action.refresh')} detail={boardErrorDetail} onRetry={() => void loadLeaderboard(board, period, true)} /> : null}
               {localMetricsError ? <Notice tone="warn" title={t('ranking.personal.error')}>{localMetricsError}</Notice> : null}
               <div className="ranking-board-heading-bar">
@@ -422,7 +422,7 @@ export function RankingPage() {
                   </div>
                 </div>
                 <div className="ranking-board-heading-right">
-                  {status?.has_credential ? <Tooltip content={personalNote} placement="bottom"><span className="ranking-personal-menu" data-testid="ranking-personal-menu"><SelectMenu value={personalMode} options={personalItems} onChange={value => setPersonalMode(value as RankingPersonalMode)} ariaLabel={t('ranking.personal.label')} /></span></Tooltip> : null}
+                  {status?.has_credential ? <Tooltip content={personalNote} placement="bottom"><span className="ranking-personal-menu" data-testid="ranking-personal-menu" data-loading={localMetricsLoading ? 'true' : undefined} aria-busy={localMetricsLoading}><SelectMenu value={personalMode} options={personalItems} onChange={value => setPersonalMode(value as RankingPersonalMode)} ariaLabel={t('ranking.personal.label')} /></span></Tooltip> : null}
                   {updatedTime ? <span className="ranking-meta-line ranking-meta-desktop-only">{t('ranking.table.updated_at', { time: updatedTime })}</span> : null}
                   {(sourceEntries.length > 12 || isSearching) ? <SearchInput size="compact" value={searchText} onChange={setSearchText} placeholder={t('ranking.table.search_placeholder')} aria-label={t('ranking.table.search_placeholder')} containerClassName="ranking-board-search" data-testid="ranking-search-input" /> : null}
                 </div>
