@@ -289,9 +289,9 @@ export function RankingPage() {
   const periodItems = useMemo(() => RANKING_PERIODS.map(v => ({ value: v, label: t(PERIOD_LABELS[v]) })), [t]);
   const personalItems = useMemo(() => [
     { value: 'official', label: t('ranking.personal.official') },
-    { value: 'local-filtered', label: t('ranking.personal.local_filtered') },
-    { value: 'local-all', label: t('ranking.personal.local_all') },
-  ], [t]);
+    { value: 'local-filtered', label: t(board === 'overall' ? 'ranking.personal.local_filtered_estimate' : 'ranking.personal.local_filtered') },
+    { value: 'local-all', label: t(board === 'overall' ? 'ranking.personal.local_all_estimate' : 'ranking.personal.local_all') },
+  ], [board, t]);
   const updatedTime = displayLeaderboard?.generated_at ? formatLocalHourMinute(displayLeaderboard.generated_at) : '';
   const personalNote = personalMode === 'official'
     ? t('ranking.personal.note_official')
@@ -427,7 +427,7 @@ export function RankingPage() {
                   {(sourceEntries.length > 12 || isSearching) ? <SearchInput size="compact" value={searchText} onChange={setSearchText} placeholder={t('ranking.table.search_placeholder')} aria-label={t('ranking.table.search_placeholder')} containerClassName="ranking-board-search" data-testid="ranking-search-input" /> : null}
                 </div>
               </div>
-              <RankingBoardList board={board} entries={filteredEntries} isSelfListed={isSelfListed} myClientId={myClientId} myEntry={(displayLeaderboard ?? leaderboard).my_entry ?? null} rankLabel={t(personalMode === 'official' ? 'ranking.table.rank' : 'ranking.table.personal_rank')} emptyText={t(isSearching ? 'ranking.table.filter_empty_title' : 'ranking.table.empty_title')} />
+              <RankingBoardList board={board} entries={filteredEntries} isSelfListed={isSelfListed} myClientId={myClientId} myEntry={(displayLeaderboard ?? leaderboard).my_entry ?? null} rankLabel={t(personalMode === 'official' ? 'ranking.table.rank' : board === 'overall' ? 'ranking.table.personal_rank_estimate' : 'ranking.table.personal_rank')} emptyText={t(isSearching ? 'ranking.table.filter_empty_title' : 'ranking.table.empty_title')} />
               <RankingAttribution />
             </div>
           )}
