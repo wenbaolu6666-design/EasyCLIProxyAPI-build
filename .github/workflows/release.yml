@@ -79,6 +79,11 @@ jobs:
             base_version="${source_version%%[-+]*}"
             release_tag="v${base_version}-pr.${PR_NUMBER}.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
             version="$(node scripts/version.mjs "${release_tag#v}")"
+          elif [ -z "$release_tag" ] && [ "$event_name" = "workflow_dispatch" ] && [ -n "${GITHUB_REF_NAME:-}" ] && [ "$GITHUB_REF_NAME" != "main" ] && [ "$GITHUB_REF_NAME" != "dev" ]; then
+            base_version="${source_version%%[-+]*}"
+            branch_slug="$(printf '%s' "$GITHUB_REF_NAME" | tr '[:upper:]' '[:lower:]' | sed 's#[^a-z0-9.-]#-#g')"
+            release_tag="v${base_version}-test.${branch_slug}.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+            version="$(node scripts/version.mjs "${release_tag#v}")"
           elif [ -z "$release_tag" ]; then
             release_tag="v$source_version"
             version="$source_version"

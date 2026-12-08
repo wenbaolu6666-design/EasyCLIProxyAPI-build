@@ -79,6 +79,16 @@ describe('release version resolution workflow', () => {
     expect(outputs.version).toBe(sourceVersion);
   });
 
+  it('uses a distinct test version for manual feature branch builds', () => {
+    const outputs = runResolveVersionScript({
+      REQUESTED_VERSION: '',
+      GITHUB_EVENT_NAME: 'workflow_dispatch',
+      GITHUB_REF_NAME: 'WenPaul/ranking-client-sort',
+    });
+    expect(outputs.tag).toBe(`v${baseVersion}-test.wenpaul-ranking-client-sort.10.1`);
+    expect(outputs.version).toBe(`${baseVersion}-test.wenpaul-ranking-client-sort.10.1`);
+  });
+
   it('resolves pull request tag and version', () => {
     const outputs = runResolveVersionScript({
       REQUESTED_VERSION: '',
