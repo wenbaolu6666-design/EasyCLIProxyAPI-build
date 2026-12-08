@@ -131,9 +131,11 @@ export function RankingPage() {
     const mountedAt = Date.now(), cleanups: (() => void)[] = [];
     const sub = (p: Promise<() => void>) => void p.then(stop => { if (disposed) stop(); else cleanups.push(stop); }).catch(() => {});
     const scheduleQuiet = (immediate = false) => {
-      if (!disposed && windowActivity.active()) void schedulerRef.current?.schedule(() => {
-        void loadStatus({ quiet: true, refresh: true });
-        void loadLeaderboard(board, period, false, true);
+      if (!disposed && windowActivity.active()) void schedulerRef.current?.schedule(async () => {
+        await Promise.all([
+          loadStatus({ quiet: true, refresh: true }),
+          loadLeaderboard(board, period, false, true),
+        ]);
       }, immediate);
     };
     sub(onUsageRecordsUpdated(() => scheduleQuiet(false)));
