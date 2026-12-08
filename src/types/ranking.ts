@@ -5,6 +5,7 @@ export type RankingBoard = (typeof RANKING_BOARDS)[number];
 
 export const RANKING_PERIODS = ['today', 'yesterday', 'week', 'month', 'year', 'all'] as const;
 export type RankingPeriod = (typeof RANKING_PERIODS)[number];
+export type RankingPersonalMode = 'official' | 'local-filtered' | 'local-all';
 
 export type RankingParticipationState =
   | 'not_joined'
@@ -95,7 +96,6 @@ export interface RankingOverallDetails {
 
 export interface RankingLeaderboardEntry {
   rank: number;
-  official_rank?: number;
   client_id: string;
   display_name: string;
   avatar_id: string;
@@ -115,6 +115,33 @@ export interface RankingLeaderboardResponse {
   my_entry?: RankingLeaderboardEntry | null;
   entries: RankingLeaderboardEntry[];
   total_entries: number;
+}
+
+export interface RankingLocalMetrics {
+  period: RankingPeriod;
+  mode: 'all' | 'filtered';
+  start: string;
+  end: string;
+  total_tokens: string;
+  input_tokens: string;
+  output_tokens: string;
+  cache_read_tokens: string;
+  cache_write_tokens: string;
+  reasoning_tokens: string;
+  request_count: string;
+  success_count: string;
+  success_rate: string;
+  cache_read_rate: string | null;
+  ttft_mean_ms: string | null;
+  ttft_samples: string;
+  latency_mean_ms: string | null;
+  latency_samples: string;
+  cost_usd: string | null;
+  cost_complete: boolean;
+  matched_models: number;
+  total_models: number;
+  excluded_tokens: string;
+  excluded_requests: string;
 }
 
 export interface RankingReportItem {

@@ -61,7 +61,7 @@ function RankingRowCells({ entry, context }: { entry: RankingLeaderboardEntry; c
   const details = board === 'overall' ? entry.details : null;
 
   return <>
-    <span role="cell" className="ranking-cell-rank"><span className="ranking-rank-badge" data-place={podiumOf(entry)} title={entry.official_rank && entry.official_rank !== entry.rank ? t('ranking.table.official_rank_title', { rank: String(entry.official_rank) }) : undefined}>{entry.rank}</span></span>
+    <span role="cell" className="ranking-cell-rank"><span className="ranking-rank-badge" data-place={podiumOf(entry)}>{entry.rank}</span></span>
     <span role="cell" className="ranking-cell-who">
       <RankingAvatar avatarUrl={entry.avatar_url} avatarId={entry.avatar_id} name={entry.display_name} size={34} />
       <span className="ranking-who-text">

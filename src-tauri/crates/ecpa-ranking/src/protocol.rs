@@ -314,6 +314,17 @@ impl RankingHttpClient {
         Ok(out)
     }
 
+    pub(crate) async fn get_model_catalog(&self, service_url: &str, proxy_url: Option<&str>) -> Result<serde_json::Value, RankingError> {
+        let (status, headers, resp) = self.send_raw(service_url, Method::GET, "/v1/models", true, None, "application/json", proxy_url, |r| r).await?;
+        let body = read_bounded(resp, MAX_LEADERBOARD_RESPONSE_BYTES, &[]).await?;
+        if status != StatusCode::OK { return Err(parse_upstream_error(status, &headers, &body, &[])); }
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| RankingError::protocol("invalid model catalog response"))?;
+        if value.get("models").and_then(|v| v.as_array()).is_none_or(|models| models.is_empty()) {
+            return Err(RankingError::protocol("model catalog is empty"));
+        }
+        Ok(value)
+    }
+
     pub(crate) async fn get_avatar_catalog(&self, service_url: &str, proxy_url: Option<&str>) -> Result<AvatarCatalog, RankingError> {
         let (status, headers, resp) = self.send_raw(service_url, Method::GET, "/avatars/catalog.json", true, None, "application/json", proxy_url, |r| r).await?;
         let body = read_bounded(resp, MAX_CATALOG_RESPONSE_BYTES, &[]).await?;

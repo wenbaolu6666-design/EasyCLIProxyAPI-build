@@ -314,7 +314,6 @@ describe('ranking helpers', () => {
     const markup = renderToStaticMarkup(createElement(I18nProvider, null, createElement(RankingBoardList, {
       board: 'usage', entries: [topEntry], isSelfListed: false, myClientId: '27', myEntry, emptyText: 'empty',
     })));
-    expect(markup).not.toContain('data-pinned="true"');
     expect(markup.match(/data-ranking-client="27"/g)).toHaveLength(1);
     expect(markup.indexOf('data-ranking-client="27"')).toBeGreaterThan(markup.indexOf('data-ranking-client="1"'));
   });
@@ -328,18 +327,6 @@ describe('ranking helpers', () => {
     })));
     expect(markup.match(/data-ranking-client="27"/g)).toHaveLength(1);
     expect(markup).not.toContain('ranking-rows-detached');
-  });
-
-  test('labels client-side ranks and keeps the official rank in the tooltip', () => {
-    const myEntry: RankingLeaderboardEntry = {
-      rank: 1, official_rank: 79, client_id: '27', display_name: 'wbl666', avatar_id: '1', metric: '1110245', reporting_clients: ['easy-cliproxyapi'],
-    };
-    const markup = renderToStaticMarkup(createElement(I18nProvider, null, createElement(RankingBoardList, {
-      board: 'overall', entries: [], isSelfListed: false, myClientId: '27', myEntry,
-      rankLabel: translate('en', 'ranking.table.display_rank'), emptyText: 'empty',
-    })));
-    expect(markup).toContain(translate('en', 'ranking.table.display_rank'));
-    expect(markup).toContain(translate('en', 'ranking.table.official_rank_title', { rank: '79' }));
   });
 
   test('browser mock runtime handles full ranking lifecycle commands', async () => {

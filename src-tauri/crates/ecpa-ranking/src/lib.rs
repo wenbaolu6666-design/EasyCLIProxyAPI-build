@@ -1,4 +1,5 @@
 pub(crate) mod crypto;
+pub(crate) mod local;
 pub(crate) mod protocol;
 pub(crate) mod service;
 pub(crate) mod snapshot;
@@ -14,6 +15,7 @@ pub use service::{
     RankingPreviewSnapshotDto, RankingState, RankingStatusDto, RankingStatusUpdatedEvent,
     RankingSyncResultDto,
 };
+pub use local::RankingLocalMetricsDto;
 
 use ecpa_core::{remote_cpa::RemoteCpaState, runtime, GuiConfigState};
 use service::{emit_ranking_status_updated, resolve_runtime_context, RankingRuntimeContext, SyncOptions};
@@ -64,6 +66,27 @@ pub(crate) async fn get_ranking_preview(
     let engine = ranking.engine.clone();
     runtime::async_runtime::spawn_blocking(move || engine.preview_day(&ctx, day.as_deref()))
         .await.map_err(|e| format!("Ranking preview task failed: {e}"))?.map_err(|e| e.to_rpc_string())
+}
+
+#[ecpa_macros::ecpa_command]
+pub(crate) async fn get_ranking_local_metrics(
+    ranking: runtime::State<'_, RankingState>, remote: runtime::State<'_, RemoteCpaState>,
+    gui_config: runtime::State<'_, GuiConfigState>, target_revision: Option<u32>,
+    period: Option<String>, mode: Option<String>,
+) -> Result<RankingLocalMetricsDto, String> {
+    let ctx = ctx_for(&remote, &gui_config, target_revision).await?;
+    let period = period.unwrap_or_else(|| "today".into());
+    let mode = mode.unwrap_or_else(|| "filtered".into());
+    if !matches!(mode.as_str(), "all" | "filtered") { return Err("invalid local ranking mode".into()); }
+    let engine = ranking.engine.clone();
+    let catalog = match mode.as_str() {
+        "filtered" => Some(engine.get_model_catalog(&ctx).await.map_err(|e| e.to_rpc_string())?),
+        _ => engine.get_model_catalog(&ctx).await.ok(),
+    };
+    let root = ctx.db_root.clone();
+    runtime::async_runtime::spawn_blocking(move || {
+        local::compute_local_metrics(&root, &period, &mode, catalog.as_ref(), chrono::Local::now())
+    }).await.map_err(|e| format!("Local ranking metrics task failed: {e}"))?
 }
 
 #[ecpa_macros::ecpa_command]

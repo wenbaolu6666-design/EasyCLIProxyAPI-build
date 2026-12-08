@@ -15,14 +15,15 @@ import { useI18n } from '../../i18n';
 import type { MessageKey } from '../../i18n/resources';
 import { openExternalUrl } from '../../services/appSettings';
 import { onRankingStatusUpdated, onUsageRecordsUpdated } from '../../services/events';
-import { getRankingLeaderboard, getRankingStatus, updateRankingSettings } from '../../services/ranking';
+import { getRankingLeaderboard, getRankingLocalMetrics, getRankingStatus, updateRankingSettings } from '../../services/ranking';
 import { createRefreshScheduler } from '../../services/refreshScheduler';
 import { pollWhileActive, windowActivity } from '../../services/windowActivity';
 import {
   RANKING_BOARDS, RANKING_PERIODS, describeRankingRollover, describeRankingWindow, filterRankingEntries,
   formatLocalHourMinute, formatLocalMonthDayTime, formatLocalTimeZoneOffset, formatRankingCount,
   formatRankingExactCount, formatUtcMonthDayTime, normalizeRankingSyncIntervalSeconds, parseRankingRpcError,
-  rankingParticipationTone, type RankingBoard, type RankingLeaderboardResponse, type RankingPeriod, type RankingStatus,
+  rankingParticipationTone, type RankingBoard, type RankingLeaderboardResponse, type RankingLocalMetrics,
+  type RankingPeriod, type RankingPersonalMode, type RankingStatus,
 } from '../../types/ranking';
 import { RankingAvatar } from './RankingAvatar';
 import { BOARD_FORMULA_KEYS, BOARD_LABEL_KEYS, RankingBoardList } from './RankingBoardList';
@@ -30,7 +31,7 @@ import { RankingIntervalEditor } from './RankingIntervalEditor';
 import { RankingJoinModal } from './RankingJoinModal';
 import { RankingManageDrawer } from './RankingManageDrawer';
 import { GithubMark, RankingAttribution } from './RankingMark';
-import { sortRankingEntries, type RankingSortMode } from './rankingSort';
+import { applyPersonalRanking } from './personalRanking';
 import {
   canSyncRanking, canToggleRankingReporting, formatEnCount, formatIntervalText,
   RankingErrorNotice, RankingScheduleCopy, RankingTipCard, runRankingSync,
@@ -73,7 +74,10 @@ export function RankingPage() {
   const { t, locale } = useI18n();
   const [board, setBoard] = useState<RankingBoard>('overall');
   const [period, setPeriod] = useState<RankingPeriod>('today');
-  const [sortMode, setSortMode] = useState<RankingSortMode>('official');
+  const [personalMode, setPersonalMode] = useState<RankingPersonalMode>('official');
+  const [localMetrics, setLocalMetrics] = useState<RankingLocalMetrics | null>(null);
+  const [localMetricsLoading, setLocalMetricsLoading] = useState(false);
+  const [localMetricsError, setLocalMetricsError] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
   const [joinModalMode, setJoinModalMode] = useState<JoinMode | null>(null);
   const [isManageOpen, setIsManageOpen] = useState(false);
@@ -154,6 +158,26 @@ export function RankingPage() {
     void loadLeaderboard(board, period, force);
   }, [board, period, refreshSeq, loadLeaderboard]);
 
+  useEffect(() => {
+    if (personalMode === 'official' || !leaderboard) {
+      setLocalMetrics(null);
+      setLocalMetricsError(null);
+      setLocalMetricsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLocalMetricsLoading(true);
+    setLocalMetricsError(null);
+    void getRankingLocalMetrics(period, personalMode).then((metrics) => {
+      if (!cancelled) setLocalMetrics(metrics);
+    }).catch((error) => {
+      if (!cancelled) setLocalMetricsError(parseRankingRpcError(error).message);
+    }).finally(() => {
+      if (!cancelled) setLocalMetricsLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [leaderboard, personalMode, period]);
+
   const handleStatusUpdated = useCallback((next: RankingStatus) => {
     statusReqRef.current += 1;
     const now = Date.now();
@@ -232,17 +256,24 @@ export function RankingPage() {
   const canToggle = canToggleRankingReporting(status);
   useEffect(() => { if (isManageOpen || !canToggle) setPopoverOpen(false); }, [canToggle, isManageOpen]);
 
-  const myClientId = leaderboard?.my_client_id || status?.client_id;
-  const sourceEntries = useMemo(() => leaderboard?.entries ?? [], [leaderboard?.entries]);
-  const activeSortMode = board === 'overall' ? sortMode : 'official';
-  const rankedEntries = useMemo(() => sortRankingEntries(sourceEntries, activeSortMode), [sourceEntries, activeSortMode]);
-  const rankedMyEntry = useMemo(() => {
-    const listed = rankedEntries.find(entry => entry.client_id === myClientId);
-    if (listed || !leaderboard?.my_entry) return listed ?? null;
-    return sortRankingEntries([...rankedEntries, leaderboard.my_entry], activeSortMode)
-      .find(entry => entry.client_id === myClientId) ?? null;
-  }, [activeSortMode, leaderboard?.my_entry, myClientId, rankedEntries]);
-  const filteredEntries = useMemo(() => filterRankingEntries(rankedEntries, searchText), [rankedEntries, searchText]);
+  const displayLeaderboard = useMemo(() => {
+    if (!leaderboard || personalMode === 'official' || !localMetrics) return leaderboard;
+    const clientId = leaderboard.my_client_id || status?.client_id;
+    const source = !leaderboard.my_entry && clientId
+      ? {
+        ...leaderboard,
+        my_entry: {
+          rank: 0, client_id: clientId, display_name: status?.display_name ?? '',
+          avatar_id: status?.avatar_id ?? '1', avatar_url: status?.avatar_url ?? null,
+          reporting_clients: [], metric: '0',
+        },
+      }
+      : leaderboard;
+    return applyPersonalRanking(source, localMetrics);
+  }, [leaderboard, localMetrics, personalMode, status]);
+  const myClientId = displayLeaderboard?.my_client_id || status?.client_id;
+  const sourceEntries = useMemo(() => displayLeaderboard?.entries ?? [], [displayLeaderboard?.entries]);
+  const filteredEntries = useMemo(() => filterRankingEntries(sourceEntries, searchText), [sourceEntries, searchText]);
   const isSelfListed = Boolean(myClientId && sourceEntries.some(e => e.client_id === myClientId));
   const isSearching = searchText.trim() !== '';
   const hasSeat = Boolean(status?.has_credential && status.client_id && status.display_name && status.participation_state !== 'withdrawn');
@@ -252,20 +283,21 @@ export function RankingPage() {
   const noticeSpec = status ? STATUS_NOTICES[status.participation_state] : undefined;
   const statusNotice = status && noticeSpec && noticeSpec[2](status) ? <Notice tone={noticeSpec[0]} title={t(noticeSpec[1])} /> : null;
   const primarySpec = status ? PRIMARY_ACTIONS[status.participation_state] : undefined;
-  const boardWindow = leaderboard ? describeRankingWindow(leaderboard.period, leaderboard.start, leaderboard.end, leaderboard.generated_at.slice(0, 4)) : null;
+  const boardWindow = displayLeaderboard ? describeRankingWindow(displayLeaderboard.period, displayLeaderboard.start, displayLeaderboard.end, displayLeaderboard.generated_at.slice(0, 4)) : null;
   const isBoardUnavailable = boardError?.code === 'leaderboard_unavailable' || boardError?.code === 'ranking_unavailable';
   const boardErrorDetail = boardError ? (isBoardUnavailable ? t('ranking.table.load_error_unavailable') : boardError.message) : undefined;
   const periodItems = useMemo(() => RANKING_PERIODS.map(v => ({ value: v, label: t(PERIOD_LABELS[v]) })), [t]);
-  const sortItems = useMemo(() => [
-    { value: 'official', label: t('ranking.sort.official') },
-    { value: 'tokens', label: t('ranking.sort.tokens') },
-    { value: 'requests', label: t('ranking.sort.requests') },
-    { value: 'success', label: t('ranking.sort.success') },
-    { value: 'cache', label: t('ranking.sort.cache') },
-    { value: 'ttft', label: t('ranking.sort.ttft') },
-    { value: 'latency', label: t('ranking.sort.latency') },
+  const personalItems = useMemo(() => [
+    { value: 'official', label: t('ranking.personal.official') },
+    { value: 'local-filtered', label: t('ranking.personal.local_filtered') },
+    { value: 'local-all', label: t('ranking.personal.local_all') },
   ], [t]);
-  const updatedTime = leaderboard?.generated_at ? formatLocalHourMinute(leaderboard.generated_at) : '';
+  const updatedTime = displayLeaderboard?.generated_at ? formatLocalHourMinute(displayLeaderboard.generated_at) : '';
+  const personalNote = personalMode === 'official'
+    ? t('ranking.personal.note_official')
+    : board === 'overall'
+      ? t('ranking.personal.note_overall_estimate')
+      : t(personalMode === 'local-filtered' ? 'ranking.personal.note_filtered' : 'ranking.personal.note_all');
   const scheduleTip = status ? (!status.usage_ingest_active && !status.reporting_enabled ? t('ranking.strip.ingest_disabled_notice') : t(status.reporting_enabled ? 'ranking.schedule.header_tip_on' : 'ranking.schedule.header_tip_off', { interval: syncIntervalText })) : undefined;
 
   const todayTooltip = useMemo(() => {
@@ -372,14 +404,15 @@ export function RankingPage() {
           ) : !leaderboard ? (
             <div className="ranking-board-skeleton" aria-busy="true" aria-label={t('common.loading')}><div className="ranking-loading-placeholder is-head" /><div className="ranking-loading-placeholder is-tall" /></div>
           ) : (
-            <div className="ranking-board-body" data-fetching={boardLoading ? 'true' : undefined}>
+            <div className="ranking-board-body" data-fetching={boardLoading || localMetricsLoading ? 'true' : undefined}>
               {boardError ? <RankingErrorNotice tone="warn" title={t('ranking.table.load_error_title')} actionLabel={t('ranking.action.refresh')} detail={boardErrorDetail} onRetry={() => void loadLeaderboard(board, period, true)} /> : null}
+              {localMetricsError ? <Notice tone="warn" title={t('ranking.personal.error')} /> : null}
               <div className="ranking-board-heading-bar">
                 <div className="ranking-board-heading-left">
                   <h2 className="ranking-board-heading"><span>{t(PERIOD_LABELS[period])}</span><span className="ranking-board-heading-dot" aria-hidden="true">•</span><span>{t(BOARD_LABEL_KEYS[board])}</span></h2>
                   <div className="ranking-meta-line ranking-board-meta">
                     {boardWindow ? <><span>{t(boardWindow.key as MessageKey, boardWindow.params)}</span><span aria-hidden="true">·</span></> : null}
-                    <span>{leaderboard.total_entries === 1 ? t('ranking.table.participants_one') : t('ranking.table.participants_count', { count: String(leaderboard.total_entries) })}</span>
+                    <span>{(displayLeaderboard ?? leaderboard).total_entries === 1 ? t('ranking.table.participants_one') : t('ranking.table.participants_count', { count: String((displayLeaderboard ?? leaderboard).total_entries) })}</span>
                     {rollover ? <>
                       <span aria-hidden="true">·</span>
                       <Tooltip content={rolloverTooltip} placement="bottom">
@@ -389,12 +422,12 @@ export function RankingPage() {
                   </div>
                 </div>
                 <div className="ranking-board-heading-right">
-                  {board === 'overall' ? <Tooltip content={t('ranking.sort.note')} placement="bottom"><span className="ranking-sort-menu" data-testid="ranking-sort-menu"><SelectMenu value={sortMode} options={sortItems} onChange={value => setSortMode(value as RankingSortMode)} ariaLabel={t('ranking.sort.label')} /></span></Tooltip> : null}
+                  {status?.has_credential ? <Tooltip content={personalNote} placement="bottom"><span className="ranking-personal-menu" data-testid="ranking-personal-menu"><SelectMenu value={personalMode} options={personalItems} onChange={value => setPersonalMode(value as RankingPersonalMode)} ariaLabel={t('ranking.personal.label')} /></span></Tooltip> : null}
                   {updatedTime ? <span className="ranking-meta-line ranking-meta-desktop-only">{t('ranking.table.updated_at', { time: updatedTime })}</span> : null}
                   {(sourceEntries.length > 12 || isSearching) ? <SearchInput size="compact" value={searchText} onChange={setSearchText} placeholder={t('ranking.table.search_placeholder')} aria-label={t('ranking.table.search_placeholder')} containerClassName="ranking-board-search" data-testid="ranking-search-input" /> : null}
                 </div>
               </div>
-              <RankingBoardList board={board} entries={filteredEntries} isSelfListed={isSelfListed} myClientId={myClientId} myEntry={rankedMyEntry} rankLabel={t(activeSortMode === 'official' ? 'ranking.table.rank' : 'ranking.table.display_rank')} emptyText={t(isSearching ? 'ranking.table.filter_empty_title' : 'ranking.table.empty_title')} />
+              <RankingBoardList board={board} entries={filteredEntries} isSelfListed={isSelfListed} myClientId={myClientId} myEntry={(displayLeaderboard ?? leaderboard).my_entry ?? null} rankLabel={t(personalMode === 'official' ? 'ranking.table.rank' : 'ranking.table.personal_rank')} emptyText={t(isSearching ? 'ranking.table.filter_empty_title' : 'ranking.table.empty_title')} />
               <RankingAttribution />
             </div>
           )}

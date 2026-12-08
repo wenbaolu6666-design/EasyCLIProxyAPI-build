@@ -45,7 +45,7 @@ ecpa_core::runtime::rpc_routes! {
             apply_usage_model_prices,
         ],
         ecpa_ranking => [
-            get_ranking_status, get_ranking_leaderboard, get_ranking_avatar, get_ranking_preview,
+            get_ranking_status, get_ranking_leaderboard, get_ranking_avatar, get_ranking_preview, get_ranking_local_metrics,
             update_ranking_settings, start_ranking_registration, complete_ranking_registration,
             cancel_ranking_pending_registration, sync_ranking_now, withdraw_ranking, reset_ranking_local,
         ],

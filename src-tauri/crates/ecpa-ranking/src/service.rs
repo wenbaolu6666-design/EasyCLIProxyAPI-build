@@ -173,8 +173,9 @@ pub(crate) struct SyncOptions {
 
 #[derive(Clone)] struct CachedLeaderboard { data: LeaderboardResponse, fetched_at: DateTime<Utc>, last_forced_at: Option<DateTime<Utc>>, seq: u64 }
 #[derive(Clone)] struct CachedCatalog { catalog: AvatarCatalog, fetched_at: DateTime<Utc> }
+#[derive(Clone)] struct CachedModelCatalog { data: serde_json::Value, fetched_at: DateTime<Utc> }
 #[derive(Clone)] struct CachedDaySummary { source: String, pending_inbox_count: i64, has_ingest_gap: bool, requests: i64, tokens: i64, models: i64, fetched_at: DateTime<Utc> }
-#[derive(Default)] struct RankingCache { leaderboards: HashMap<String, CachedLeaderboard>, leaderboard_floor: u64, catalogs: HashMap<String, CachedCatalog>, avatar_images: HashMap<String, AvatarImage>, day_summaries: HashMap<String, CachedDaySummary> }
+#[derive(Default)] struct RankingCache { leaderboards: HashMap<String, CachedLeaderboard>, leaderboard_floor: u64, catalogs: HashMap<String, CachedCatalog>, model_catalogs: HashMap<String, CachedModelCatalog>, avatar_images: HashMap<String, AvatarImage>, day_summaries: HashMap<String, CachedDaySummary> }
 #[derive(Default)] struct CachedServerId { server_id: String, checked_at: Option<DateTime<Utc>> }
 
 #[derive(Clone)]
@@ -504,6 +505,22 @@ impl RankingEngine {
             });
         }
         Ok(project_leaderboard_dto(&resp, &cfg.client_id))
+    }
+
+    pub(crate) async fn get_model_catalog(&self, ctx: &RankingRuntimeContext) -> Result<serde_json::Value, RankingError> {
+        let cached = read_rw(&self.cache).model_catalogs.get(&ctx.service_url)
+            .filter(|cached| (self.now() - cached.fetched_at) < Duration::minutes(5))
+            .map(|cached| cached.data.clone());
+        if let Some(data) = cached { return Ok(data); }
+        let flight = self.acquire_in_flight_lock(&format!("models|{}", ctx.service_url));
+        let _guard = flight.lock().await;
+        let cached = read_rw(&self.cache).model_catalogs.get(&ctx.service_url)
+            .filter(|cached| (self.now() - cached.fetched_at) < Duration::minutes(5))
+            .map(|cached| cached.data.clone());
+        if let Some(data) = cached { return Ok(data); }
+        let data = self.client.get_model_catalog(&ctx.service_url, ctx.proxy_url.as_deref()).await?;
+        write_rw(&self.cache).model_catalogs.insert(ctx.service_url.clone(), CachedModelCatalog { data: data.clone(), fetched_at: self.now() });
+        Ok(data)
     }
 
     pub(crate) async fn get_avatar_data_url(
@@ -1165,6 +1182,7 @@ impl RankingEngine {
         g.leaderboards.clear();
         g.leaderboard_floor = self.leaderboard_seq.load(Ordering::Acquire);
         g.catalogs.clear();
+        g.model_catalogs.clear();
         g.avatar_images.clear();
         g.day_summaries.clear();
     }

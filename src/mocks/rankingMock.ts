@@ -137,6 +137,21 @@ export function createRankingMock(scenario: BrowserMockScenario) {
             total_requests: scenario === 'empty' ? 0 : 420, total_tokens: scenario === 'empty' ? 0 : 18_400_000,
             model_count: scenario === 'empty' ? 0 : 2, items: scenario === 'empty' ? [] : structuredClone(PREVIEW_ITEMS),
           };
+        case 'get_ranking_local_metrics':
+          return {
+            period: str(payload.period) || 'today', mode: str(payload.mode) || 'filtered',
+            start: new Date().toISOString(), end: new Date().toISOString(),
+            total_tokens: scenario === 'empty' ? '0' : '76840000', input_tokens: scenario === 'empty' ? '0' : '52000000',
+            output_tokens: scenario === 'empty' ? '0' : '24840000', cache_read_tokens: scenario === 'empty' ? '0' : '31000000',
+            cache_write_tokens: '0', reasoning_tokens: scenario === 'empty' ? '0' : '4200000',
+            request_count: scenario === 'empty' ? '0' : '1820', success_count: scenario === 'empty' ? '0' : '1804',
+            success_rate: scenario === 'empty' ? '0.00' : '99.12', cache_read_rate: scenario === 'empty' ? null : '59.62',
+            ttft_mean_ms: scenario === 'empty' ? null : '345.00', ttft_samples: scenario === 'empty' ? '0' : '1800',
+            latency_mean_ms: scenario === 'empty' ? null : '1540.00', latency_samples: scenario === 'empty' ? '0' : '1800',
+            cost_usd: scenario === 'empty' ? null : '18.60', cost_complete: true,
+            matched_models: scenario === 'empty' ? 0 : 2, total_models: scenario === 'empty' ? 0 : 2,
+            excluded_tokens: '0', excluded_requests: '0',
+          };
         case 'update_ranking_settings': {
           const patch: Partial<RankingStatus> = {};
           let changed = false;

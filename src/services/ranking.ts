@@ -4,7 +4,9 @@ import type {
   RankingBoard,
   RankingCompleteOutcome,
   RankingLeaderboardResponse,
+  RankingLocalMetrics,
   RankingPeriod,
+  RankingPersonalMode,
   RankingPreviewSnapshot,
   RankingStatus,
   RankingSyncResult,
@@ -27,6 +29,10 @@ export function getRankingLeaderboard(
     period,
     refresh,
   });
+}
+
+export function getRankingLocalMetrics(period: RankingPeriod, mode: Exclude<RankingPersonalMode, 'official'>): Promise<RankingLocalMetrics> {
+  return invokeRanking<RankingLocalMetrics>('get_ranking_local_metrics', { period, mode });
 }
 
 export function getRankingPreview(day: 'today' | 'yesterday' = 'today'): Promise<RankingPreviewSnapshot> {

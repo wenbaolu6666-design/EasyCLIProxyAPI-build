@@ -185,7 +185,7 @@
   text-underline-offset: 3px;
 }
 .ranking-board-search { width: 210px; flex: none; }
-.ranking-sort-menu { width: 148px; flex: none; }
+.ranking-personal-menu { width: 156px; flex: none; }
 .ranking-board { min-width: 0; }
 .ranking-row {
   position: relative; display: grid; align-items: center; column-gap: 14px; min-height: 58px; padding: 10px 14px;
