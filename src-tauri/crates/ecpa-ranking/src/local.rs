@@ -394,10 +394,11 @@ pub fn compute_local_metrics(
                 .saturating_sub(cache_read)
                 .saturating_sub(cache_write)
                 .max(0);
-            cost_usd += uncached as f64 * prices.input.unwrap_or(0.0)
+            cost_usd += (uncached as f64 * prices.input.unwrap_or(0.0)
                 + cache_read as f64 * prices.cache_read.unwrap_or(0.0)
                 + cache_write as f64 * prices.cache_write.unwrap_or(0.0)
-                + output as f64 * prices.output.unwrap_or(0.0);
+                + output as f64 * prices.output.unwrap_or(0.0))
+                / 1_000_000.0;
         } else {
             cost_complete = false;
         }
