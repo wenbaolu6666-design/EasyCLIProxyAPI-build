@@ -654,6 +654,8 @@ export function ApiAccessPage() {
   const [dialogDraft, setDialogDraft] = useState<ProviderDraft>(emptyProviderDraft);
   const [apiAccessRemarks, setApiAccessRemarks] = useState<Record<string, string>>({});
   const [healthDialogRow, setHealthDialogRow] = useState<ProviderRow | null>(null);
+  const [healthDialogSession, setHealthDialogSession] = useState(0);
+  const openHealthDialog = (row: ProviderRow) => { setHealthDialogSession((s) => s + 1); setHealthDialogRow(row); };
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const activeDefinition = definitionFor(activeCategory);
   const dragSensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }), useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }));
@@ -663,16 +665,20 @@ export function ApiAccessPage() {
     setError('');
     try {
       const responses = await Promise.allSettled(providerLoadDefinitions.map(async (def) => ({ section: def.section, records: await providerGroupsApi.get(def.section) })));
+      const updates: Array<{ section: ProviderSection; records: Record<string, unknown>[] }> = [];
       const failures: string[] = [];
-      setRecords((current) => {
-        const next = { ...current };
-        responses.forEach((res, i) => {
-          if (res.status === 'fulfilled') next[res.value.section] = res.value.records;
-          else failures.push(`${providerLabel(providerLoadDefinitions[i])}: ${String(res.reason)}`);
-        });
-        return next;
+      responses.forEach((res, i) => {
+        if (res.status === 'fulfilled') updates.push(res.value);
+        else failures.push(`${providerLabel(providerLoadDefinitions[i])}: ${String(res.reason)}`);
       });
-      if (failures.length) setError(t('apiAccess.error.partialLoad', { errors: failures.join('; ') }));
+      if (updates.length) {
+        setRecords((current) => {
+          const next = { ...current };
+          updates.forEach(({ section, records: recs }) => { next[section] = recs; });
+          return next;
+        });
+      }
+      if (failures.length) setError(translate(getCurrentLocale(), 'apiAccess.error.partialLoad', { errors: failures.join('; ') }));
     } catch (err) { setError(String(err)); } finally { if (showLoading) setLoading(false); }
   }, []);
 
@@ -776,7 +782,7 @@ export function ApiAccessPage() {
       let draftToSave: ProviderDraft = { ...preparedForSave, baseUrl, proxyUrl };
       if (def.openAi && targetCategory !== 'deepseek' && !editingRow && draftToSave.models.length === 0) {
         try {
-          const fetched = await fetchModels('openai', baseUrl, parsedApiKeys[0], undefined,
+          const fetched = await fetchModels('openai', baseUrl, parsedApiKeys[0] ?? '', undefined,
             prepared.groupKeys?.[0] ? providerHeadersFromRecord(effectiveProviderKey({ headers: providerHeaders }, serializeProviderKey(prepared.groupKeys[0]))) : providerHeaders,
             undefined, readString(providerDraftConnection(draftToSave, prepared.groupKeys?.[0]), 'proxy-url'));
           if (!fetched.length) throw new Error(t('apiAccess.error.noModels'));
@@ -825,12 +831,28 @@ export function ApiAccessPage() {
     await mutateSection(row.section, (cur) => { if (!row.source) throw new Error(t('apiAccess.error.stale')); return removeProviderEntry(cur, row.source); }, { fullReload: true, noticeKey: 'apiAccess.notice.deleted' });
   };
 
-  const toggleProviderModel = (row: ProviderRow, modelName: string, enabled: boolean) =>
-    mutateSection(row.section, (latest) => {
+  const toggleProviderModel = async (row: ProviderRow, modelName: string, enabled: boolean) => {
+    let nextRow: ProviderRow | null = null;
+    await mutateSection(row.section, (latest) => {
       if (!row.source) throw new Error(t('apiAccess.error.stale'));
+      const location = locateProviderEntry(latest, row.source);
       const nextRec = providerRecordWithModelEnabledState(row.section, row.record, modelName, enabled);
-      return nextRec ? updateProviderEntry(latest, row.source, row.record, nextRec) : null;
+      if (!nextRec) return null;
+      const next = updateProviderEntry(latest, row.source, row.record, nextRec);
+      const detached = next.length > latest.length;
+      const nextGroupIdx = location.groupIndex + (detached ? 1 : 0);
+      const nextKeyIdx = row.source.keyIndex === undefined ? undefined : detached ? 0 : location.keyIndex;
+      const matched = providerRowsFromGroups(row.section, next).find(
+        (r) => r.source?.groupIndex === nextGroupIdx && r.source?.keyIndex === nextKeyIdx,
+      );
+      nextRow = matched ? { ...matched, authIndex: row.authIndex, remark: row.remark } : null;
+      return next;
     }, { rethrow: true });
+    if (nextRow) {
+      const updatedRow: ProviderRow = nextRow;
+      setHealthDialogRow((cur) => (cur && providerHealthIdentity(cur) === providerHealthIdentity(row) ? updatedRow : cur));
+    }
+  };
 
   const toggleProvider = async (row: ProviderRow) => {
     setBusy(true); setError(''); setNotice('');
@@ -860,7 +882,7 @@ export function ApiAccessPage() {
   };
 
   const addActionLabel = t(activeDefinition.openAi ? 'apiAccess.entries.addProvider' : 'apiAccess.entries.addKey');
-  const rowHandlers = { busy, onHealth: setHealthDialogRow, onToggle: (r: ProviderRow) => void toggleProvider(r), onEdit: openEdit, onDelete: (r: ProviderRow) => void deleteRow(r) };
+  const rowHandlers = { busy, onHealth: openHealthDialog, onToggle: (r: ProviderRow) => void toggleProvider(r), onEdit: openEdit, onDelete: (r: ProviderRow) => void deleteRow(r) };
 
   return (
     <section className="page management-page api-access-page">
@@ -947,7 +969,7 @@ export function ApiAccessPage() {
 
       {dialogOpen ? <ApiProviderDialog activeCategory={editingRow?.category ?? dialogCategory} editingRow={editingRow} initialDraft={dialogDraft} busy={busy} onClose={() => setDialogOpen(false)} onSave={saveProvider} /> : null}
       {healthDialogRow ? (
-        <ProviderHealthDialog key={providerHealthIdentity(healthDialogRow)} row={healthDialogRow} onClose={() => setHealthDialogRow(null)}
+        <ProviderHealthDialog key={healthDialogSession} row={healthDialogRow} onClose={() => setHealthDialogRow(null)}
           onModelToggle={providerSupportsModelExclusions(healthDialogRow.section) ? (m, en) => toggleProviderModel(healthDialogRow, m, en) : undefined} />
       ) : null}
       <FloatingNotice key={feedback.revision} notice={feedback.notice} onDismiss={feedback.clearNotice} />
@@ -968,7 +990,17 @@ function ProviderHealthDialog({ row: baseRow, onClose, onModelToggle }: { row: P
     return { ...baseRow, record, apiKey: readString(key, 'api-key'), apiKeys: [readString(key, 'api-key')], authIndex: readString(key, 'auth-index', 'authIndex'), models: modelsFromRecord(record.models) };
   }, [baseRow, groupKeys, selectedKeyIdx]);
 
-  const configuredModels = useMemo(() => mergeProviderHealthModels([], row.models), [row.models]);
+  const configuredModelsKey = useMemo(
+    () => row.models.map((m) => `${m.name}\u0000${m.alias ?? ''}\u0000${m.displayName ?? ''}`).join('\u0001'),
+    [row.models],
+  );
+  const configuredModelsRef = useRef<ModelOption[]>([]);
+  const configuredModels = useMemo(() => {
+    const merged = mergeProviderHealthModels([], row.models);
+    configuredModelsRef.current = merged;
+    return merged;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [configuredModelsKey]);
   const [models, setModels] = useState<ModelOption[]>(configuredModels);
   const [modelLoading, setModelLoading] = useState(true);
   const [modelError, setModelError] = useState('');
@@ -978,28 +1010,33 @@ function ProviderHealthDialog({ row: baseRow, onClose, onModelToggle }: { row: P
   const [modelEnabled, setModelEnabled] = useState<Record<string, boolean>>({});
   const controllerRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    setModels(configuredModels); setResults({}); setCheckingAll(false);
-    setModelEnabled(Object.fromEntries(configuredModels.map((m) => [m.name.toLowerCase(), !isModelExcluded(row.record, m.name)])));
-  }, [configuredModels, row.record]);
-
+  const healthProvider = row.category === 'deepseek' ? 'deepseek' : providerModelType(row.section, row.record);
+  const healthHeaders = useMemo(() => providerHeadersFromRecord(row.record), [row.record]);
+  const healthHeadersKey = JSON.stringify(healthHeaders);
+  const healthProxyUrl = readString(row.record, 'proxy-url');
+  const healthApiKeysKey = row.apiKeys.join('\u0000');
   const healthOptions = useMemo<ProviderHealthCheckOptions>(() => ({
-    provider: row.category === 'deepseek' ? 'deepseek' : providerModelType(row.section, row.record),
+    provider: healthProvider,
     baseUrl: row.baseUrl, apiKeys: row.apiKeys, authIndex: row.authIndex,
-    customHeaders: providerHeadersFromRecord(row.record), proxyUrl: readString(row.record, 'proxy-url'), timeoutMs: PROVIDER_HEALTH_TIMEOUT_MS,
-  }), [row]);
+    customHeaders: healthHeaders, proxyUrl: healthProxyUrl, timeoutMs: PROVIDER_HEALTH_TIMEOUT_MS,
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [healthProvider, row.baseUrl, healthApiKeysKey, row.authIndex, healthHeadersKey, healthProxyUrl]);
+
+  useEffect(() => {
+    setModels(configuredModelsRef.current); setResults({}); setCheckingAll(false); setModelEnabled({});
+  }, [configuredModelsKey, healthOptions, selectedKeyIdx]);
 
   useEffect(() => {
     const controller = new AbortController();
     controllerRef.current = controller;
     let disposed = false;
     setModelLoading(true); setModelError('');
-    void fetchModels(healthOptions.provider, healthOptions.baseUrl, row.apiKeys.find((k) => k.trim()) ?? '', healthOptions.authIndex, healthOptions.customHeaders, healthOptions.timeoutMs, healthOptions.proxyUrl)
-      .then((discovered) => { if (!disposed) setModels(mergeProviderHealthModels(discovered, row.models)); })
+    void fetchModels(healthOptions.provider, healthOptions.baseUrl, healthOptions.apiKeys.find((k) => k.trim()) ?? '', healthOptions.authIndex, healthOptions.customHeaders, healthOptions.timeoutMs, healthOptions.proxyUrl)
+      .then((discovered) => { if (!disposed) setModels(mergeProviderHealthModels(discovered, configuredModelsRef.current)); })
       .catch((err) => { if (!disposed) setModelError(String(err).replace(/^Error:\s*/i, '')); })
       .finally(() => { if (!disposed) setModelLoading(false); });
     return () => { disposed = true; controller.abort(); };
-  }, [healthOptions, row.apiKeys, row.models]);
+  }, [configuredModelsKey, healthOptions, selectedKeyIdx]);
 
   const visibleModels = useMemo(() => { const q = search.trim().toLowerCase(); return q ? models.filter((m) => modelSearchText(m).includes(q)) : models; }, [models, search]);
   const summary = useMemo(() => {
@@ -1064,7 +1101,7 @@ function ProviderHealthDialog({ row: baseRow, onClose, onModelToggle }: { row: P
           const errMsg = checked?.status === 'failed' ? checked.errorCode === 'missing-direct-key' ? t('apiAccess.health.missingDirectKey') : checked.timedOut ? t('apiAccess.health.timeout') : checked.error || t('apiAccess.health.failed') : '';
           const latencyTitle = checked?.firstTokenLatencyMs !== undefined ? t('apiAccess.health.firstTokenLatencyResult', { latency: checked.firstTokenLatencyMs }) : checked?.responseLatencyMs !== undefined ? t('apiAccess.health.responseLatencyResult', { latency: checked.responseLatencyMs }) : errMsg || undefined;
           const latencyInline = checked?.firstTokenLatencyMs !== undefined ? t('apiAccess.health.firstTokenInline', { latency: checked.firstTokenLatencyMs }) : checked?.responseLatencyMs !== undefined ? t('apiAccess.health.responseInline', { latency: checked.responseLatencyMs }) : '';
-          const enabled = modelEnabled[key] ?? true;
+          const enabled = modelEnabled[key] ?? !isModelExcluded(row.record, model.name);
           return (
             <div className={`provider-health-model-row ${checked?.status === 'failed' ? 'failed' : ''}${enabled ? '' : ' disabled'}`} key={model.name}>
               <div className="provider-health-model-name">
@@ -1139,6 +1176,8 @@ export function ApiProviderDialog({ activeCategory, editingRow, initialDraft, bu
   const [thinkingLevelInput, setThinkingLevelInput] = useState('');
   const [excludedRuleInput, setExcludedRuleInput] = useState('');
   const [selectedModelNames, setSelectedModelNames] = useState<Set<string>>(() => new Set(mergeModelOptions(initialDraft.models).map((m) => m.name.toLowerCase())));
+  const [modelKeys, setModelKeys] = useState<number[]>(() => initialDraft.models.map((_, i) => i + 1));
+  const nextModelKeyRef = useRef(initialDraft.models.length + 1);
   const modelCardRef = useRef<HTMLDivElement>(null);
   const discoveryInitRef = useRef(false);
   const discoveryReqRef = useRef(0);
@@ -1197,16 +1236,21 @@ export function ApiProviderDialog({ activeCategory, editingRow, initialDraft, bu
 
   const applyModelSelection = () => {
     if (modelLoading || !selectedModels.length) return;
+    const byName = new Map<string, ModelOption[]>();
+    for (const m of draft.models) { const k = m.name.trim().toLowerCase(); const list = byName.get(k); if (list) list.push(m); else byName.set(k, [m]); }
+    const nextModels = selectedModels.flatMap((sel) => byName.get(sel.name.toLowerCase()) ?? [sel]);
     setDraft((cur) => {
-      const byName = new Map<string, ModelOption[]>();
-      for (const m of cur.models) { const k = m.name.trim().toLowerCase(); const list = byName.get(k); if (list) list.push(m); else byName.set(k, [m]); }
+      const curByName = new Map<string, ModelOption[]>();
+      for (const m of cur.models) { const k = m.name.trim().toLowerCase(); const list = curByName.get(k); if (list) list.push(m); else curByName.set(k, [m]); }
+      const merged = selectedModels.flatMap((sel) => curByName.get(sel.name.toLowerCase()) ?? [sel]);
       return {
         ...cur,
-        models: selectedModels.flatMap((sel) => byName.get(sel.name.toLowerCase()) ?? [sel]),
+        models: merged,
         modelSelectionCatalog: activeSection === 'openai-compatibility' ? undefined : discoveredModels ?? cur.modelSelectionCatalog,
         excludedModelsText: activeSection === 'openai-compatibility' || discoveredModels === null ? cur.excludedModelsText : exclusionsForModelSelection(cur.excludedModelsText ?? '', discoveredModels, selectedModels),
       };
     });
+    setModelKeys(Array.from({ length: nextModels.length }, () => nextModelKeyRef.current++));
     closeModelDiscovery();
   };
 
@@ -1267,16 +1311,16 @@ export function ApiProviderDialog({ activeCategory, editingRow, initialDraft, bu
           <div className={`model-config-summary surface-dashed ${configuredModels.length || hasExclusions ? 'has-models' : ''}`}><strong>{modelSummaryTitle}</strong><span>{modelSummaryDetail}</span></div>
           <div className="model-config-entries">
             {draft.models.map((model, idx) => (
-              <div className="provider-model-config" key={idx}>
+              <div className="provider-model-config" key={modelKeys[idx] ?? idx}>
                 <div className="model-config-entry">
-                  <input value={model.name} onChange={(e) => updateModels((ms) => ms.map((m, i) => (i === idx ? { ...m, name: e.currentTarget.value } : m)))} placeholder={t('apiAccess.models.namePlaceholder')} aria-label={t('apiAccess.models.namePlaceholder')} disabled={busy} />
-                  <input value={model.alias ?? ''} onChange={(e) => updateModels((ms) => ms.map((m, i) => (i === idx ? { ...m, alias: e.currentTarget.value } : m)))} placeholder={t('apiAccess.models.aliasPlaceholder')} aria-label={t('apiAccess.models.aliasPlaceholder')} disabled={busy} />
-                  <button type="button" className="icon-button quiet danger small-button" onClick={() => updateModels((ms) => ms.filter((_, i) => i !== idx))} disabled={busy} title={t('apiAccess.models.remove')} aria-label={t('apiAccess.models.remove')}><Trash2 size={14} /></button>
+                  <input value={model.name} onChange={(e) => { const name = e.currentTarget.value; updateModels((ms) => ms.map((m, i) => (i === idx ? { ...m, name } : m))); }} placeholder={t('apiAccess.models.namePlaceholder')} aria-label={t('apiAccess.models.namePlaceholder')} disabled={busy} />
+                  <input value={model.alias ?? ''} onChange={(e) => { const alias = e.currentTarget.value; updateModels((ms) => ms.map((m, i) => (i === idx ? { ...m, alias } : m))); }} placeholder={t('apiAccess.models.aliasPlaceholder')} aria-label={t('apiAccess.models.aliasPlaceholder')} disabled={busy} />
+                  <button type="button" className="icon-button quiet danger small-button" onClick={() => { updateModels((ms) => ms.filter((_, i) => i !== idx)); setModelKeys((ks) => ks.filter((_, i) => i !== idx)); }} disabled={busy} title={t('apiAccess.models.remove')} aria-label={t('apiAccess.models.remove')}><Trash2 size={14} /></button>
                 </div>
                 <ProviderModelFields section={activeSection} value={model.config ?? { ...(model.thinking ? { thinking: model.thinking } : {}) }} onChange={(config) => updateModels((ms) => ms.map((m, i) => (i === idx ? { ...m, config, thinking: isRecord(config.thinking) ? config.thinking : undefined } : m)))} />
               </div>
             ))}
-            <button type="button" className="secondary-button compact-button model-config-add" onClick={() => updateModels((ms) => [...ms, { name: '', alias: '' }])} disabled={busy}><Plus size={14} />{t('apiAccess.models.add')}</button>
+            <button type="button" className="secondary-button compact-button model-config-add" onClick={() => { updateModels((ms) => [...ms, { name: '', alias: '' }]); setModelKeys((ks) => [...ks, nextModelKeyRef.current++]); }} disabled={busy}><Plus size={14} />{t('apiAccess.models.add')}</button>
           </div>
           {!def.openAi ? (
             <TagListInput className="thinking-level-config provider-excluded-quick surface-sunken" title={t('ui.phase3.excludedModelsQuickTitle')} description={t('ui.phase3.excludedModelsQuickDesc')}

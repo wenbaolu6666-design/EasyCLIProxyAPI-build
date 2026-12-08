@@ -35,6 +35,7 @@ type AppUpdateContextValue = {
   hasUpdate: boolean;
   processing: boolean;
   check: () => Promise<void>;
+  reset: () => void;
   requestInstall: (offer: AppUpdateInfo) => void;
   dismissConfirm: () => void;
   install: (preserveCore?: boolean) => Promise<void>;
@@ -64,6 +65,15 @@ export function AppUpdateProvider({ children, enabled = true }: { children: Reac
   const startupCheckStarted = useRef(false);
   const checkSequence = useRef(0);
 
+  const reset = useCallback(() => {
+    checkSequence.current += 1;
+    setInfo(null);
+    setError('');
+    setChecking(false);
+    setInstallOffer(null);
+    setTask((current) => (current.running ? current : idleTask));
+  }, []);
+
   const check = useCallback(async () => {
     const sequence = ++checkSequence.current;
     setChecking(true);
@@ -85,6 +95,16 @@ export function AppUpdateProvider({ children, enabled = true }: { children: Reac
     } catch (nextError) {
       if (sequence !== checkSequence.current) return;
       setInfo(null);
+      setTask((current) => (
+        current.running
+          ? current
+          : {
+              ...current,
+              phase: 'idle',
+              targetVersion: null,
+              message: null,
+            }
+      ));
       setError(String(nextError));
     } finally {
       if (sequence === checkSequence.current) setChecking(false);
@@ -92,7 +112,10 @@ export function AppUpdateProvider({ children, enabled = true }: { children: Reac
   }, []);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setInstallOffer(null);
+      return;
+    }
     let disposed = false;
     let stopListening: (() => void) | undefined;
 
@@ -113,7 +136,7 @@ export function AppUpdateProvider({ children, enabled = true }: { children: Reac
     }).then((stop) => {
       if (disposed) stop();
       else stopListening = stop;
-    });
+    }).catch(() => undefined);
 
     if (!startupCheckStarted.current) {
       startupCheckStarted.current = true;
@@ -169,10 +192,10 @@ export function AppUpdateProvider({ children, enabled = true }: { children: Reac
 
   const install = useCallback(async (preserveCore = false) => {
     setInstallOffer(null);
-    if (!installOffer?.installAvailable || !installOffer.autoUpdateSupported) return;
+    if (!installOffer?.updateAvailable || !installOffer.autoUpdateSupported) return;
     setError('');
     try {
-      await startAppUpdate(preserveCore, installOffer.updateChannel, installOffer.latestVersion);
+      await startAppUpdate(preserveCore, installOffer.latestVersion);
     } catch (nextError) {
       setError(String(nextError));
     }
@@ -194,14 +217,15 @@ export function AppUpdateProvider({ children, enabled = true }: { children: Reac
     checking,
     installOffer,
     confirmOpen,
-    hasUpdate: Boolean(info?.updateAvailable),
+    hasUpdate: enabled && Boolean(info?.updateAvailable),
     processing: task.running,
     check,
+    reset,
     requestInstall: (offer) => setInstallOffer(offer),
     dismissConfirm: () => setInstallOffer(null),
     install,
     cancel,
-  }), [cancel, check, checking, confirmOpen, error, info, install, installOffer, task]);
+  }), [cancel, check, checking, confirmOpen, enabled, error, info, install, installOffer, reset, task]);
 
   return <AppUpdateContext.Provider value={value}>{children}</AppUpdateContext.Provider>;
 }
