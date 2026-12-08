@@ -8,6 +8,7 @@ import { PageHeader } from '../../components/PageHeader';
 import { Popover } from '../../components/Popover';
 import { SearchInput } from '../../components/SearchInput';
 import { SegmentedControl } from '../../components/SegmentedControl';
+import { SelectMenu } from '../../components/SelectMenu';
 import { Switch } from '../../components/Switch';
 import { Tooltip } from '../../components/Tooltip';
 import { useI18n } from '../../i18n';
@@ -29,6 +30,7 @@ import { RankingIntervalEditor } from './RankingIntervalEditor';
 import { RankingJoinModal } from './RankingJoinModal';
 import { RankingManageDrawer } from './RankingManageDrawer';
 import { GithubMark, RankingAttribution } from './RankingMark';
+import { sortRankingEntries, type RankingSortMode } from './rankingSort';
 import {
   canSyncRanking, canToggleRankingReporting, formatEnCount, formatIntervalText,
   RankingErrorNotice, RankingScheduleCopy, RankingTipCard, runRankingSync,
@@ -71,6 +73,7 @@ export function RankingPage() {
   const { t, locale } = useI18n();
   const [board, setBoard] = useState<RankingBoard>('overall');
   const [period, setPeriod] = useState<RankingPeriod>('today');
+  const [sortMode, setSortMode] = useState<RankingSortMode>('official');
   const [searchText, setSearchText] = useState('');
   const [joinModalMode, setJoinModalMode] = useState<JoinMode | null>(null);
   const [isManageOpen, setIsManageOpen] = useState(false);
@@ -112,13 +115,13 @@ export function RankingPage() {
     finally { if (!quiet && reqId === statusReqRef.current) setStatusLoading(false); }
   }, [applyStatus]);
 
-  const loadLeaderboard = useCallback(async (b: RankingBoard, p: RankingPeriod, force: boolean) => {
+  const loadLeaderboard = useCallback(async (b: RankingBoard, p: RankingPeriod, force: boolean, quiet = false) => {
     const reqId = ++boardReqRef.current;
-    setBoardLoading(true); setBoardError(null);
+    if (!quiet) { setBoardLoading(true); setBoardError(null); }
     setLeaderboard(prev => (prev && prev.board === b ? prev : null));
     try { const next = await getRankingLeaderboard(b, p, force); if (reqId === boardReqRef.current) setLeaderboard(next); }
-    catch (err) { if (reqId === boardReqRef.current) { const e = parseRankingRpcError(err); setBoardError({ code: e.code, message: e.message }); } }
-    finally { if (reqId === boardReqRef.current) setBoardLoading(false); }
+    catch (err) { if (!quiet && reqId === boardReqRef.current) { const e = parseRankingRpcError(err); setBoardError({ code: e.code, message: e.message }); } }
+    finally { if (!quiet && reqId === boardReqRef.current) setBoardLoading(false); }
   }, []);
 
   useEffect(() => { void loadStatus({ refresh: true }); }, [loadStatus]);
@@ -128,7 +131,10 @@ export function RankingPage() {
     const mountedAt = Date.now(), cleanups: (() => void)[] = [];
     const sub = (p: Promise<() => void>) => void p.then(stop => { if (disposed) stop(); else cleanups.push(stop); }).catch(() => {});
     const scheduleQuiet = (immediate = false) => {
-      if (!disposed && windowActivity.active()) void schedulerRef.current?.schedule(() => loadStatus({ quiet: true, refresh: true }), immediate);
+      if (!disposed && windowActivity.active()) void schedulerRef.current?.schedule(() => {
+        void loadStatus({ quiet: true, refresh: true });
+        void loadLeaderboard(board, period, false, true);
+      }, immediate);
     };
     sub(onUsageRecordsUpdated(() => scheduleQuiet(false)));
     sub(onRankingStatusUpdated(({ payload }) => {
@@ -138,7 +144,7 @@ export function RankingPage() {
     }));
     const stopPoll = pollWhileActive(() => { if (Date.now() - mountedAt >= 1_000) scheduleQuiet(true); }, 30_000, () => schedulerRef.current?.cancelPending());
     return () => { disposed = true; cleanups.forEach(fn => fn()); stopPoll(); schedulerRef.current?.cancelPending(); };
-  }, [loadStatus]);
+  }, [board, period, loadLeaderboard, loadStatus]);
 
   useEffect(() => {
     const force = refreshSeq !== lastSeqRef.current;
@@ -225,10 +231,18 @@ export function RankingPage() {
   useEffect(() => { if (isManageOpen || !canToggle) setPopoverOpen(false); }, [canToggle, isManageOpen]);
 
   const myClientId = leaderboard?.my_client_id || status?.client_id;
-  const allEntries = useMemo(() => leaderboard?.entries ?? [], [leaderboard?.entries]);
-  const filteredEntries = useMemo(() => filterRankingEntries(allEntries, searchText), [allEntries, searchText]);
-  const isSelfListed = Boolean(myClientId && allEntries.some(e => e.client_id === myClientId));
+  const sourceEntries = useMemo(() => {
+    const entries = leaderboard?.entries ?? [];
+    const myEntry = leaderboard?.my_entry;
+    return myEntry && !entries.some(entry => entry.client_id === myEntry.client_id) ? [...entries, myEntry] : entries;
+  }, [leaderboard]);
+  const activeSortMode = board === 'overall' ? sortMode : 'official';
+  const rankedEntries = useMemo(() => sortRankingEntries(sourceEntries, activeSortMode), [sourceEntries, activeSortMode]);
+  const rankedMyEntry = rankedEntries.find(entry => entry.client_id === myClientId) ?? null;
+  const filteredEntries = useMemo(() => filterRankingEntries(rankedEntries, searchText), [rankedEntries, searchText]);
+  const isSelfListed = Boolean(myClientId && sourceEntries.some(e => e.client_id === myClientId));
   const isSearching = searchText.trim() !== '';
+  const pinMyEntry = Boolean(rankedMyEntry && !isSearching && (!isSelfListed || rankedMyEntry.rank > 10));
   const hasSeat = Boolean(status?.has_credential && status.client_id && status.display_name && status.participation_state !== 'withdrawn');
   const seatTone = status ? rankingParticipationTone(status.participation_state, status.reporting_enabled) : 'neutral';
   const syncIntervalText = formatIntervalText(t, status?.sync_interval_seconds);
@@ -240,6 +254,15 @@ export function RankingPage() {
   const isBoardUnavailable = boardError?.code === 'leaderboard_unavailable' || boardError?.code === 'ranking_unavailable';
   const boardErrorDetail = boardError ? (isBoardUnavailable ? t('ranking.table.load_error_unavailable') : boardError.message) : undefined;
   const periodItems = useMemo(() => RANKING_PERIODS.map(v => ({ value: v, label: t(PERIOD_LABELS[v]) })), [t]);
+  const sortItems = useMemo(() => [
+    { value: 'official', label: t('ranking.sort.official') },
+    { value: 'tokens', label: t('ranking.sort.tokens') },
+    { value: 'requests', label: t('ranking.sort.requests') },
+    { value: 'success', label: t('ranking.sort.success') },
+    { value: 'cache', label: t('ranking.sort.cache') },
+    { value: 'ttft', label: t('ranking.sort.ttft') },
+    { value: 'latency', label: t('ranking.sort.latency') },
+  ], [t]);
   const updatedTime = leaderboard?.generated_at ? formatLocalHourMinute(leaderboard.generated_at) : '';
   const scheduleTip = status ? (!status.usage_ingest_active && !status.reporting_enabled ? t('ranking.strip.ingest_disabled_notice') : t(status.reporting_enabled ? 'ranking.schedule.header_tip_on' : 'ranking.schedule.header_tip_off', { interval: syncIntervalText })) : undefined;
 
@@ -364,11 +387,12 @@ export function RankingPage() {
                   </div>
                 </div>
                 <div className="ranking-board-heading-right">
+                  {board === 'overall' ? <Tooltip content={t('ranking.sort.note')} placement="bottom"><span className="ranking-sort-menu" data-testid="ranking-sort-menu"><SelectMenu value={sortMode} options={sortItems} onChange={value => setSortMode(value as RankingSortMode)} ariaLabel={t('ranking.sort.label')} /></span></Tooltip> : null}
                   {updatedTime ? <span className="ranking-meta-line ranking-meta-desktop-only">{t('ranking.table.updated_at', { time: updatedTime })}</span> : null}
-                  {(allEntries.length > 12 || isSearching) ? <SearchInput size="compact" value={searchText} onChange={setSearchText} placeholder={t('ranking.table.search_placeholder')} aria-label={t('ranking.table.search_placeholder')} containerClassName="ranking-board-search" data-testid="ranking-search-input" /> : null}
+                  {(sourceEntries.length > 12 || isSearching) ? <SearchInput size="compact" value={searchText} onChange={setSearchText} placeholder={t('ranking.table.search_placeholder')} aria-label={t('ranking.table.search_placeholder')} containerClassName="ranking-board-search" data-testid="ranking-search-input" /> : null}
                 </div>
               </div>
-              <RankingBoardList board={board} entries={filteredEntries} isSelfListed={isSelfListed} myClientId={myClientId} myEntry={leaderboard.my_entry ?? null} emptyText={t(isSearching ? 'ranking.table.filter_empty_title' : 'ranking.table.empty_title')} />
+              <RankingBoardList board={board} entries={filteredEntries} pinMyEntry={pinMyEntry} myClientId={myClientId} myEntry={rankedMyEntry} rankLabel={t(activeSortMode === 'official' ? 'ranking.table.rank' : 'ranking.table.display_rank')} emptyText={t(isSearching ? 'ranking.table.filter_empty_title' : 'ranking.table.empty_title')} />
               <RankingAttribution />
             </div>
           )}

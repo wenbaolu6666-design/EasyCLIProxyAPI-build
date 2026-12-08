@@ -61,7 +61,7 @@ function RankingRowCells({ entry, context }: { entry: RankingLeaderboardEntry; c
   const details = board === 'overall' ? entry.details : null;
 
   return <>
-    <span role="cell" className="ranking-cell-rank"><span className="ranking-rank-badge" data-place={podiumOf(entry)}>{entry.rank}</span></span>
+    <span role="cell" className="ranking-cell-rank"><span className="ranking-rank-badge" data-place={podiumOf(entry)} title={entry.official_rank && entry.official_rank !== entry.rank ? t('ranking.table.official_rank_title', { rank: String(entry.official_rank) }) : undefined}>{entry.rank}</span></span>
     <span role="cell" className="ranking-cell-who">
       <RankingAvatar avatarUrl={entry.avatar_url} avatarId={entry.avatar_id} name={entry.display_name} size={34} />
       <span className="ranking-who-text">
@@ -82,28 +82,37 @@ function RankingRowCells({ entry, context }: { entry: RankingLeaderboardEntry; c
 }
 
 export interface RankingBoardListProps {
-  board: RankingBoard; entries: readonly RankingLeaderboardEntry[]; isSelfListed: boolean;
-  myClientId?: string; myEntry: RankingLeaderboardEntry | null; emptyText: string;
+  board: RankingBoard; entries: readonly RankingLeaderboardEntry[]; pinMyEntry: boolean;
+  myClientId?: string; myEntry: RankingLeaderboardEntry | null; rankLabel?: string; emptyText: string;
 }
 
-export function RankingBoardList({ board, entries, isSelfListed, myClientId, myEntry, emptyText }: RankingBoardListProps) {
+export function RankingBoardList({ board, entries, pinMyEntry, myClientId, myEntry, rankLabel, emptyText }: RankingBoardListProps) {
   const { t } = useI18n();
   const context = useMemo(() => ({ board, myClientId }), [board, myClientId]);
+  const pinnedEntry = pinMyEntry ? myEntry : null;
+  const visibleEntries = pinnedEntry ? entries.filter(entry => entry.client_id !== pinnedEntry.client_id) : entries;
 
   return (
     <div className="ranking-board" data-board={board === 'overall' ? 'overall' : 'single'}>
       <div role="table" aria-label={t('ranking.title')}>
         <div role="row" className="ranking-row ranking-row-head">
-          <span role="columnheader" className="ranking-cell-rank">{t('ranking.table.rank')}</span>
+          <span role="columnheader" className="ranking-cell-rank">{rankLabel ?? t('ranking.table.rank')}</span>
           <span role="columnheader">{t('ranking.table.participant')}</span>
           <span role="columnheader" className="ranking-cell-metric">{t(BOARD_METRIC_KEYS[board])}</span>
           {board === 'overall' ? OVERALL_COLS.map(c => (
             <span key={c.col} role="columnheader" className="ranking-cell-num" data-col={c.col}>{t(c.label)}</span>
           )) : null}
         </div>
-        {entries.length === 0 ? <div className="ranking-board-empty">{emptyText}</div> : (
+        {pinnedEntry ? (
+          <div role="rowgroup" className="ranking-rows-detached" data-pinned="true">
+            <div role="row" className="ranking-row" data-ranking-client={pinnedEntry.client_id} data-self="true" data-podium={podiumOf(pinnedEntry)}>
+              <RankingRowCells entry={pinnedEntry} context={context} />
+            </div>
+          </div>
+        ) : null}
+        {visibleEntries.length === 0 ? (pinnedEntry ? null : <div className="ranking-board-empty">{emptyText}</div>) : (
           <div role="rowgroup" className="ranking-rows">
-            {entries.map(entry => (
+            {visibleEntries.map(entry => (
               <div key={entry.client_id} role="row" className="ranking-row" data-ranking-client={entry.client_id}
                 data-podium={podiumOf(entry)} data-self={myClientId && entry.client_id === myClientId ? 'true' : undefined}>
                 <RankingRowCells entry={entry} context={context} />
@@ -111,13 +120,6 @@ export function RankingBoardList({ board, entries, isSelfListed, myClientId, myE
             ))}
           </div>
         )}
-        {myEntry && !isSelfListed ? (
-          <div role="rowgroup" className="ranking-rows-detached">
-            <div role="row" className="ranking-row" data-self="true" data-podium={podiumOf(myEntry)}>
-              <RankingRowCells entry={myEntry} context={context} />
-            </div>
-          </div>
-        ) : null}
       </div>
     </div>
   );

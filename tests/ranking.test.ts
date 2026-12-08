@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { supportedLocales, translate } from '../src/i18n';
+import { I18nProvider, supportedLocales, translate } from '../src/i18n';
 import { rankingEn } from '../src/i18n/ranking';
 import { createBrowserMockRuntime } from '../src/mocks/browserMockRuntime';
 import {
@@ -38,6 +38,7 @@ import {
   type RankingSyncResult,
 } from '../src/types/ranking';
 import { resolveRankingClient, resolveRankingClients } from '../src/pages/ranking/RankingClients';
+import { RankingBoardList } from '../src/pages/ranking/RankingBoardList';
 
 describe('ranking helpers', () => {
   test('formatRankingCount preserves BigInt precision beyond MAX_SAFE_INTEGER', () => {
@@ -301,6 +302,33 @@ describe('ranking helpers', () => {
         expect(value.trim().length).toBeGreaterThan(0);
       }
     }
+  });
+
+  test('pins the current user row inside the leaderboard without duplicating it', () => {
+    const topEntry: RankingLeaderboardEntry = {
+      rank: 1, client_id: '1', display_name: 'Top', avatar_id: '1', metric: '1000000', reporting_clients: [],
+    };
+    const myEntry: RankingLeaderboardEntry = {
+      rank: 79, client_id: '27', display_name: 'wbl666', avatar_id: '1', metric: '1110245', reporting_clients: ['easy-cliproxyapi'],
+    };
+    const markup = renderToStaticMarkup(createElement(I18nProvider, null, createElement(RankingBoardList, {
+      board: 'usage', entries: [topEntry, myEntry], pinMyEntry: true, myClientId: '27', myEntry, emptyText: 'empty',
+    })));
+    expect(markup).toContain('data-pinned="true"');
+    expect(markup.match(/data-ranking-client="27"/g)).toHaveLength(1);
+    expect(markup.indexOf('data-ranking-client="27"')).toBeLessThan(markup.indexOf('data-ranking-client="1"'));
+  });
+
+  test('labels client-side ranks and keeps the official rank in the tooltip', () => {
+    const myEntry: RankingLeaderboardEntry = {
+      rank: 1, official_rank: 79, client_id: '27', display_name: 'wbl666', avatar_id: '1', metric: '1110245', reporting_clients: ['easy-cliproxyapi'],
+    };
+    const markup = renderToStaticMarkup(createElement(I18nProvider, null, createElement(RankingBoardList, {
+      board: 'overall', entries: [], pinMyEntry: true, myClientId: '27', myEntry,
+      rankLabel: translate('en', 'ranking.table.display_rank'), emptyText: 'empty',
+    })));
+    expect(markup).toContain(translate('en', 'ranking.table.display_rank'));
+    expect(markup).toContain(translate('en', 'ranking.table.official_rank_title', { rank: '79' }));
   });
 
   test('browser mock runtime handles full ranking lifecycle commands', async () => {

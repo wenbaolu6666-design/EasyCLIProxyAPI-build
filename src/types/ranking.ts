@@ -95,6 +95,7 @@ export interface RankingOverallDetails {
 
 export interface RankingLeaderboardEntry {
   rank: number;
+  official_rank?: number;
   client_id: string;
   display_name: string;
   avatar_id: string;
