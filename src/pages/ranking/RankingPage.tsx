@@ -406,7 +406,7 @@ export function RankingPage() {
           ) : (
             <div className="ranking-board-body" data-fetching={boardLoading || localMetricsLoading ? 'true' : undefined}>
               {boardError ? <RankingErrorNotice tone="warn" title={t('ranking.table.load_error_title')} actionLabel={t('ranking.action.refresh')} detail={boardErrorDetail} onRetry={() => void loadLeaderboard(board, period, true)} /> : null}
-              {localMetricsError ? <Notice tone="warn" title={t('ranking.personal.error')} /> : null}
+              {localMetricsError ? <Notice tone="warn" title={t('ranking.personal.error')}>{localMetricsError}</Notice> : null}
               <div className="ranking-board-heading-bar">
                 <div className="ranking-board-heading-left">
                   <h2 className="ranking-board-heading"><span>{t(PERIOD_LABELS[period])}</span><span className="ranking-board-heading-dot" aria-hidden="true">•</span><span>{t(BOARD_LABEL_KEYS[board])}</span></h2>

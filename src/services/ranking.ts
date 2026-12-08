@@ -32,7 +32,10 @@ export function getRankingLeaderboard(
 }
 
 export function getRankingLocalMetrics(period: RankingPeriod, mode: Exclude<RankingPersonalMode, 'official'>): Promise<RankingLocalMetrics> {
-  return invokeRanking<RankingLocalMetrics>('get_ranking_local_metrics', { period, mode });
+  return invokeRanking<RankingLocalMetrics>('get_ranking_local_metrics', {
+    period,
+    mode: mode === 'local-all' ? 'all' : 'filtered',
+  });
 }
 
 export function getRankingPreview(day: 'today' | 'yesterday' = 'today'): Promise<RankingPreviewSnapshot> {
