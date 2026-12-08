@@ -93,11 +93,19 @@ export function createRankingMock(scenario: BrowserMockScenario) {
     const mapped = SAMPLE_ENTRIES.map((e) => {
       if (board === 'overall') return { ...e };
       const d = e.details!;
-      const metric = board === 'usage' ? d.total_tokens : board === 'cache' ? (d.cache_read_rate ?? '0.00') : board === 'success' ? d.success_rate : (d.ttft_mean_ms ?? '300');
+      const metric = board === 'usage'
+        ? d.total_tokens
+        : board === 'cost'
+          ? (Number(BigInt(d.total_tokens) / 100_000n) * 0.42).toFixed(2)
+          : board === 'cache'
+            ? (d.cache_read_rate ?? '0.00')
+            : board === 'success'
+              ? d.success_rate
+              : (d.ttft_mean_ms ?? '300');
       return { ...e, metric, details: null };
     });
     if (board === 'usage') mapped.sort((a, b) => Number(BigInt(b.metric) - BigInt(a.metric)));
-    else if (board === 'cache' || board === 'success') mapped.sort((a, b) => Number.parseFloat(b.metric) - Number.parseFloat(a.metric));
+    else if (board === 'cost' || board === 'cache' || board === 'success') mapped.sort((a, b) => Number.parseFloat(b.metric) - Number.parseFloat(a.metric));
     else if (board === 'ttft') mapped.sort((a, b) => Number.parseFloat(a.metric) - Number.parseFloat(b.metric));
     return mapped.map((entry, idx) => ({ ...entry, rank: idx + 1 }));
   };
