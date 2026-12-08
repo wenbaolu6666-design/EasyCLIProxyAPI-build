@@ -134,6 +134,7 @@ jobs:
         if: steps.dist-cache.outputs.cache-hit != 'true'
         run: |
           bun install --frozen-lockfile
+          bun test tests/personalRanking.test.ts tests/ranking.test.ts
           bun run build
       - name: Save built frontend dist cache
         if: ${{ github.ref == 'refs/heads/main' && steps.dist-cache.outputs.cache-hit != 'true' }}
