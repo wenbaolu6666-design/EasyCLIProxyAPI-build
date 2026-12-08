@@ -232,7 +232,6 @@
 .ranking-reading.is-primary .ranking-reading-unit { color: var(--color-text-muted); font-size: 12px; font-weight: 500; }
 .ranking-board-empty { padding: 44px 12px; color: var(--color-text-muted); font-size: var(--font-size-meta); text-align: center; }
 .ranking-rows-detached { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--color-border-default); }
-.ranking-rows-detached[data-pinned='true'] { margin: 0 0 10px; padding: 0 0 10px; border-top: 0; border-bottom: 1px dashed var(--color-border-default); }
 @container ranking-board (max-width: 960px) {
   .ranking-board[data-board='overall'] .ranking-row { grid-template-columns: 44px minmax(150px, 1.5fr) minmax(88px, 0.85fr) repeat(4, minmax(68px, 0.72fr)); }
   .ranking-board[data-board='overall'] [data-col='requests'], .ranking-board[data-board='overall'] [data-col='latency'] { display: none; }

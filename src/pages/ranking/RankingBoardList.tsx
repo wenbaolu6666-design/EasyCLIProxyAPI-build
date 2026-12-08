@@ -82,15 +82,13 @@ function RankingRowCells({ entry, context }: { entry: RankingLeaderboardEntry; c
 }
 
 export interface RankingBoardListProps {
-  board: RankingBoard; entries: readonly RankingLeaderboardEntry[]; pinMyEntry: boolean;
+  board: RankingBoard; entries: readonly RankingLeaderboardEntry[]; isSelfListed: boolean;
   myClientId?: string; myEntry: RankingLeaderboardEntry | null; rankLabel?: string; emptyText: string;
 }
 
-export function RankingBoardList({ board, entries, pinMyEntry, myClientId, myEntry, rankLabel, emptyText }: RankingBoardListProps) {
+export function RankingBoardList({ board, entries, isSelfListed, myClientId, myEntry, rankLabel, emptyText }: RankingBoardListProps) {
   const { t } = useI18n();
   const context = useMemo(() => ({ board, myClientId }), [board, myClientId]);
-  const pinnedEntry = pinMyEntry ? myEntry : null;
-  const visibleEntries = pinnedEntry ? entries.filter(entry => entry.client_id !== pinnedEntry.client_id) : entries;
 
   return (
     <div className="ranking-board" data-board={board === 'overall' ? 'overall' : 'single'}>
@@ -103,16 +101,9 @@ export function RankingBoardList({ board, entries, pinMyEntry, myClientId, myEnt
             <span key={c.col} role="columnheader" className="ranking-cell-num" data-col={c.col}>{t(c.label)}</span>
           )) : null}
         </div>
-        {pinnedEntry ? (
-          <div role="rowgroup" className="ranking-rows-detached" data-pinned="true">
-            <div role="row" className="ranking-row" data-ranking-client={pinnedEntry.client_id} data-self="true" data-podium={podiumOf(pinnedEntry)}>
-              <RankingRowCells entry={pinnedEntry} context={context} />
-            </div>
-          </div>
-        ) : null}
-        {visibleEntries.length === 0 ? (pinnedEntry ? null : <div className="ranking-board-empty">{emptyText}</div>) : (
+        {entries.length === 0 ? <div className="ranking-board-empty">{emptyText}</div> : (
           <div role="rowgroup" className="ranking-rows">
-            {visibleEntries.map(entry => (
+            {entries.map(entry => (
               <div key={entry.client_id} role="row" className="ranking-row" data-ranking-client={entry.client_id}
                 data-podium={podiumOf(entry)} data-self={myClientId && entry.client_id === myClientId ? 'true' : undefined}>
                 <RankingRowCells entry={entry} context={context} />
@@ -120,6 +111,13 @@ export function RankingBoardList({ board, entries, pinMyEntry, myClientId, myEnt
             ))}
           </div>
         )}
+        {myEntry && !isSelfListed ? (
+          <div role="rowgroup" className="ranking-rows-detached">
+            <div role="row" className="ranking-row" data-ranking-client={myEntry.client_id} data-self="true" data-podium={podiumOf(myEntry)}>
+              <RankingRowCells entry={myEntry} context={context} />
+            </div>
+          </div>
+        ) : null}
       </div>
     </div>
   );

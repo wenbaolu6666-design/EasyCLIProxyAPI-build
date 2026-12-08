@@ -233,18 +233,18 @@ export function RankingPage() {
   useEffect(() => { if (isManageOpen || !canToggle) setPopoverOpen(false); }, [canToggle, isManageOpen]);
 
   const myClientId = leaderboard?.my_client_id || status?.client_id;
-  const sourceEntries = useMemo(() => {
-    const entries = leaderboard?.entries ?? [];
-    const myEntry = leaderboard?.my_entry;
-    return myEntry && !entries.some(entry => entry.client_id === myEntry.client_id) ? [...entries, myEntry] : entries;
-  }, [leaderboard]);
+  const sourceEntries = useMemo(() => leaderboard?.entries ?? [], [leaderboard?.entries]);
   const activeSortMode = board === 'overall' ? sortMode : 'official';
   const rankedEntries = useMemo(() => sortRankingEntries(sourceEntries, activeSortMode), [sourceEntries, activeSortMode]);
-  const rankedMyEntry = rankedEntries.find(entry => entry.client_id === myClientId) ?? null;
+  const rankedMyEntry = useMemo(() => {
+    const listed = rankedEntries.find(entry => entry.client_id === myClientId);
+    if (listed || !leaderboard?.my_entry) return listed ?? null;
+    return sortRankingEntries([...rankedEntries, leaderboard.my_entry], activeSortMode)
+      .find(entry => entry.client_id === myClientId) ?? null;
+  }, [activeSortMode, leaderboard?.my_entry, myClientId, rankedEntries]);
   const filteredEntries = useMemo(() => filterRankingEntries(rankedEntries, searchText), [rankedEntries, searchText]);
   const isSelfListed = Boolean(myClientId && sourceEntries.some(e => e.client_id === myClientId));
   const isSearching = searchText.trim() !== '';
-  const pinMyEntry = Boolean(rankedMyEntry && !isSearching && (!isSelfListed || rankedMyEntry.rank > 10));
   const hasSeat = Boolean(status?.has_credential && status.client_id && status.display_name && status.participation_state !== 'withdrawn');
   const seatTone = status ? rankingParticipationTone(status.participation_state, status.reporting_enabled) : 'neutral';
   const syncIntervalText = formatIntervalText(t, status?.sync_interval_seconds);
@@ -394,7 +394,7 @@ export function RankingPage() {
                   {(sourceEntries.length > 12 || isSearching) ? <SearchInput size="compact" value={searchText} onChange={setSearchText} placeholder={t('ranking.table.search_placeholder')} aria-label={t('ranking.table.search_placeholder')} containerClassName="ranking-board-search" data-testid="ranking-search-input" /> : null}
                 </div>
               </div>
-              <RankingBoardList board={board} entries={filteredEntries} pinMyEntry={pinMyEntry} myClientId={myClientId} myEntry={rankedMyEntry} rankLabel={t(activeSortMode === 'official' ? 'ranking.table.rank' : 'ranking.table.display_rank')} emptyText={t(isSearching ? 'ranking.table.filter_empty_title' : 'ranking.table.empty_title')} />
+              <RankingBoardList board={board} entries={filteredEntries} isSelfListed={isSelfListed} myClientId={myClientId} myEntry={rankedMyEntry} rankLabel={t(activeSortMode === 'official' ? 'ranking.table.rank' : 'ranking.table.display_rank')} emptyText={t(isSearching ? 'ranking.table.filter_empty_title' : 'ranking.table.empty_title')} />
               <RankingAttribution />
             </div>
           )}

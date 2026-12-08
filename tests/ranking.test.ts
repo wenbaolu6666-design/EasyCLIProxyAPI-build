@@ -304,7 +304,7 @@ describe('ranking helpers', () => {
     }
   });
 
-  test('pins the current user row inside the leaderboard without duplicating it', () => {
+  test('shows an unlisted self row at the end of the leaderboard', () => {
     const topEntry: RankingLeaderboardEntry = {
       rank: 1, client_id: '1', display_name: 'Top', avatar_id: '1', metric: '1000000', reporting_clients: [],
     };
@@ -312,11 +312,22 @@ describe('ranking helpers', () => {
       rank: 79, client_id: '27', display_name: 'wbl666', avatar_id: '1', metric: '1110245', reporting_clients: ['easy-cliproxyapi'],
     };
     const markup = renderToStaticMarkup(createElement(I18nProvider, null, createElement(RankingBoardList, {
-      board: 'usage', entries: [topEntry, myEntry], pinMyEntry: true, myClientId: '27', myEntry, emptyText: 'empty',
+      board: 'usage', entries: [topEntry], isSelfListed: false, myClientId: '27', myEntry, emptyText: 'empty',
     })));
-    expect(markup).toContain('data-pinned="true"');
+    expect(markup).not.toContain('data-pinned="true"');
     expect(markup.match(/data-ranking-client="27"/g)).toHaveLength(1);
-    expect(markup.indexOf('data-ranking-client="27"')).toBeLessThan(markup.indexOf('data-ranking-client="1"'));
+    expect(markup.indexOf('data-ranking-client="27"')).toBeGreaterThan(markup.indexOf('data-ranking-client="1"'));
+  });
+
+  test('does not duplicate a self row that is already listed', () => {
+    const myEntry: RankingLeaderboardEntry = {
+      rank: 79, client_id: '27', display_name: 'wbl666', avatar_id: '1', metric: '1110245', reporting_clients: ['easy-cliproxyapi'],
+    };
+    const markup = renderToStaticMarkup(createElement(I18nProvider, null, createElement(RankingBoardList, {
+      board: 'usage', entries: [myEntry], isSelfListed: true, myClientId: '27', myEntry, emptyText: 'empty',
+    })));
+    expect(markup.match(/data-ranking-client="27"/g)).toHaveLength(1);
+    expect(markup).not.toContain('ranking-rows-detached');
   });
 
   test('labels client-side ranks and keeps the official rank in the tooltip', () => {
@@ -324,7 +335,7 @@ describe('ranking helpers', () => {
       rank: 1, official_rank: 79, client_id: '27', display_name: 'wbl666', avatar_id: '1', metric: '1110245', reporting_clients: ['easy-cliproxyapi'],
     };
     const markup = renderToStaticMarkup(createElement(I18nProvider, null, createElement(RankingBoardList, {
-      board: 'overall', entries: [], pinMyEntry: true, myClientId: '27', myEntry,
+      board: 'overall', entries: [], isSelfListed: false, myClientId: '27', myEntry,
       rankLabel: translate('en', 'ranking.table.display_rank'), emptyText: 'empty',
     })));
     expect(markup).toContain(translate('en', 'ranking.table.display_rank'));
