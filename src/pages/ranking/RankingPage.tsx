@@ -289,15 +289,13 @@ export function RankingPage() {
   const periodItems = useMemo(() => RANKING_PERIODS.map(v => ({ value: v, label: t(PERIOD_LABELS[v]) })), [t]);
   const personalItems = useMemo(() => [
     { value: 'official', label: t('ranking.personal.official') },
-    { value: 'local-filtered', label: t(board === 'overall' ? 'ranking.personal.local_filtered_estimate' : 'ranking.personal.local_filtered') },
-    { value: 'local-all', label: t(board === 'overall' ? 'ranking.personal.local_all_estimate' : 'ranking.personal.local_all') },
-  ], [board, t]);
+    { value: 'local-filtered', label: t('ranking.personal.local_filtered') },
+    { value: 'local-all', label: t('ranking.personal.local_all') },
+  ], [t]);
   const updatedTime = displayLeaderboard?.generated_at ? formatLocalHourMinute(displayLeaderboard.generated_at) : '';
   const personalNote = personalMode === 'official'
     ? t('ranking.personal.note_official')
-    : board === 'overall'
-      ? t('ranking.personal.note_overall_estimate')
-      : t(personalMode === 'local-filtered' ? 'ranking.personal.note_filtered' : 'ranking.personal.note_all');
+    : t(personalMode === 'local-filtered' ? 'ranking.personal.note_filtered' : 'ranking.personal.note_all');
   const scheduleTip = status ? (!status.usage_ingest_active && !status.reporting_enabled ? t('ranking.strip.ingest_disabled_notice') : t(status.reporting_enabled ? 'ranking.schedule.header_tip_on' : 'ranking.schedule.header_tip_off', { interval: syncIntervalText })) : undefined;
 
   const todayTooltip = useMemo(() => {
