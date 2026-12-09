@@ -427,7 +427,7 @@ export function RankingPage() {
                   {(sourceEntries.length > 12 || isSearching) ? <SearchInput size="compact" value={searchText} onChange={setSearchText} placeholder={t('ranking.table.search_placeholder')} aria-label={t('ranking.table.search_placeholder')} containerClassName="ranking-board-search" data-testid="ranking-search-input" /> : null}
                 </div>
               </div>
-              <RankingBoardList board={board} entries={filteredEntries} isSelfListed={isSelfListed} myClientId={myClientId} myEntry={(displayLeaderboard ?? leaderboard).my_entry ?? null} rankLabel={t(personalMode === 'official' ? 'ranking.table.rank' : board === 'overall' ? 'ranking.table.personal_rank_estimate' : 'ranking.table.personal_rank')} emptyText={t(isSearching ? 'ranking.table.filter_empty_title' : 'ranking.table.empty_title')} />
+              <RankingBoardList board={board} entries={filteredEntries} isSelfListed={isSelfListed} myClientId={myClientId} myEntry={(displayLeaderboard ?? leaderboard).my_entry ?? null} rankLabel={t('ranking.table.rank')} emptyText={t(isSearching ? 'ranking.table.filter_empty_title' : 'ranking.table.empty_title')} />
               <RankingAttribution />
             </div>
           )}
