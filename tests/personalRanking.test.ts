@@ -41,7 +41,7 @@ describe('personal local ranking', () => {
   });
 
   test('moves the current user row to the recalculated position without reordering others', () => {
-    const middle = { rank: 2, client_id: '2', display_name: 'middle', avatar_id: '1', metric: '500000000' };
+    const middle = { rank: 2, client_id: '2', display_name: 'middle', avatar_id: '1', metric: '400000000' };
     const source = {
       ...leaderboard,
       entries: [leaderboard.entries[0], leaderboard.entries[1], middle],
