@@ -13,10 +13,10 @@ const metrics: RankingLocalMetrics = {
 
 const leaderboard: RankingLeaderboardResponse = {
   board: 'usage', period: 'today', start: '2026-12-08', end: '2026-12-09', generated_at: '', my_client_id: '27',
-  my_entry: { rank: 80, client_id: '27', display_name: 'me', avatar_id: '1', metric: '1000' },
+  my_entry: { rank: 80, client_id: '27', display_name: 'me', avatar_id: '1', metric: '1000', reporting_clients: ['easy-cliproxyapi'] },
   entries: [
     { rank: 1, client_id: '1', display_name: 'top', avatar_id: '1', metric: '1000000000' },
-    { rank: 80, client_id: '27', display_name: 'me', avatar_id: '1', metric: '1000' },
+    { rank: 80, client_id: '27', display_name: 'me', avatar_id: '1', metric: '1000', reporting_clients: ['easy-cliproxyapi'] },
   ],
   total_entries: 2,
 };
@@ -36,7 +36,21 @@ describe('personal local ranking', () => {
     expect(result.entries[1].client_id).toBe('27');
     expect(result.entries[1].metric).toBe('445642905');
     expect(result.entries[1].rank).toBe(2);
+    expect(result.entries[1].reporting_clients).toEqual(['easy-cliproxyapi']);
     expect(result.my_entry?.rank).toBe(2);
+  });
+
+  test('moves the current user row to the recalculated position without reordering others', () => {
+    const middle = { rank: 2, client_id: '2', display_name: 'middle', avatar_id: '1', metric: '500000000' };
+    const source = {
+      ...leaderboard,
+      entries: [leaderboard.entries[0], leaderboard.entries[1], middle],
+      total_entries: 3,
+    };
+    const result = applyPersonalRanking(source, metrics);
+    expect(result.entries.map((entry) => entry.client_id)).toEqual(['1', '27', '2']);
+    expect(result.entries[0]).toEqual(source.entries[0]);
+    expect(result.entries[2]).toEqual(middle);
   });
 
   test('appends the current user at the end when not listed', () => {

@@ -110,12 +110,15 @@ export function applyPersonalRanking(
     if (better(officialMetric(entry), metric, leaderboard.board)) rank += 1;
   }
   const personalEntry: RankingLeaderboardEntry = {
+    ...(officialEntry ?? {
+      client_id: clientId,
+      display_name: '',
+      avatar_id: '1',
+      avatar_url: null,
+      reporting_clients: [],
+      metric: '0',
+    }),
     rank,
-    client_id: clientId,
-    display_name: officialEntry?.display_name ?? '',
-    avatar_id: officialEntry?.avatar_id ?? '1',
-    avatar_url: officialEntry?.avatar_url ?? null,
-    reporting_clients: officialEntry?.reporting_clients ?? [],
     metric: metric === null ? '—' : leaderboard.board === 'usage' ? metrics.total_tokens : metric.toFixed(2),
     details: {
       total_tokens: metrics.total_tokens,
@@ -127,9 +130,13 @@ export function applyPersonalRanking(
     },
   };
   const listed = leaderboard.entries.some((entry) => entry.client_id === clientId);
-  const entries = listed
-    ? leaderboard.entries.map((entry) => entry.client_id === clientId ? personalEntry : entry)
-    : [...leaderboard.entries, personalEntry];
+  const otherEntries = leaderboard.entries.filter((entry) => entry.client_id !== clientId);
+  const insertIndex = Math.min(Math.max(rank - 1, 0), otherEntries.length);
+  const entries = [
+    ...otherEntries.slice(0, insertIndex),
+    personalEntry,
+    ...otherEntries.slice(insertIndex),
+  ];
   return {
     ...leaderboard,
     entries,
