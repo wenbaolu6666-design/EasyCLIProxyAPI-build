@@ -79,6 +79,9 @@ jobs:
             base_version="${source_version%%[-+]*}"
             release_tag="v${base_version}-pr.${PR_NUMBER}.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
             version="$(node scripts/version.mjs "${release_tag#v}")"
+          elif [[ "$event_name" == "workflow_dispatch" && "$GITHUB_REF_NAME" == "WenPaul/test-home-model-catalog-20261209" && -z "$release_tag" ]]; then
+            version="$(node scripts/version.mjs "0.3.140-test.home-model-catalog.20261209.1")"
+            release_tag="v$version"
           elif [ -z "$release_tag" ]; then
             release_tag="v$source_version"
             version="$source_version"
@@ -97,7 +100,12 @@ jobs:
         id: matrix
         env:
           MACOS_RUNNER: ${{ inputs.macos_runner || '' }}
-        run: node scripts/release-matrix.mjs >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_NAME" == "WenPaul/test-home-model-catalog-20261209" ]]; then
+            node scripts/release-matrix.mjs | sed 's/^matrix=//' | jq -c '{include: [.include[] | select(.os == "windows" and .arch == "amd64")]}' | sed 's/^/matrix=/' >> "$GITHUB_OUTPUT"
+          else
+            node scripts/release-matrix.mjs >> "$GITHUB_OUTPUT"
+          fi
 
   frontend:
     name: Build shared frontend
@@ -111,6 +119,7 @@ jobs:
           persist-credentials: false
       - name: Restore built frontend dist cache
         id: dist-cache
+        if: github.ref_name != 'WenPaul/test-home-model-catalog-20261209'
         uses: actions/cache/restore@v5
         with:
           path: dist
@@ -129,6 +138,9 @@ jobs:
         if: steps.dist-cache.outputs.cache-hit != 'true'
         run: |
           bun install --frozen-lockfile
+          if [[ "$GITHUB_REF_NAME" == "WenPaul/test-home-model-catalog-20261209" ]]; then
+            bun test tests/homeOverview.test.ts tests/useHomeOverview.test.ts tests/homeOverviewCards.test.tsx
+          fi
           bun run build
       - name: Save built frontend dist cache
         if: ${{ github.ref == 'refs/heads/main' && steps.dist-cache.outputs.cache-hit != 'true' }}
