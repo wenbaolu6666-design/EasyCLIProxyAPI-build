@@ -622,6 +622,101 @@ fn disable_removes_stale_provider_entries_from_both_paths_in_a_mixed_config() {
 }
 
 #[test]
+fn provider_registration_preserves_routing_priority_weight_and_position_in_both_schemas() {
+    for v8 in [false, true] {
+        let key_field = if v8 { "keys" } else { "api-key-entries" };
+        for priority in [42_i64, -5_i64] {
+            let mut acp_entry = json!({
+                "name": PROVIDER,
+                "priority": priority,
+                "prefix": "custom",
+                "proxy-url": "direct",
+                "base-url": "http://127.0.0.1:11111/v1",
+                "disabled": false,
+                "models": [{"name": "acp/stale-model"}]
+            });
+            acp_entry[key_field] = json!([{"api-key": "old-key", "proxy-url": "http://bad.proxy", "weight": 7}]);
+            let providers = json!([
+                acp_entry,
+                {"name": "other", "base-url": "https://example.test"}
+            ]);
+            let mut document: serde_norway::Value = serde_norway::to_value(if v8 {
+                json!({"config-version": 8, "api-keys": {"openai-compatibility": providers}})
+            } else {
+                json!({"openai-compatibility": providers})
+            }).unwrap();
+
+            let updated = provider_entry("http://127.0.0.1:22222/v1", "new-key", &models(), v8).unwrap();
+            assert!(patch_provider(&mut document, Some(updated.clone())).unwrap());
+            assert!(!patch_provider(&mut document, Some(updated)).unwrap());
+
+            let groups = if v8 { &document["api-keys"]["openai-compatibility"] } else { &document["openai-compatibility"] };
+            let seq = groups.as_sequence().unwrap();
+            assert_eq!(seq.len(), 2);
+            assert_eq!(seq[0]["name"].as_str(), Some(PROVIDER));
+            assert_eq!(seq[1]["name"].as_str(), Some("other"));
+            assert_eq!(seq[0]["priority"].as_i64(), Some(priority));
+            assert_eq!(seq[0]["prefix"].as_str(), Some("custom"));
+            assert!(seq[0].get("proxy-url").is_none());
+            assert_eq!(seq[0]["base-url"].as_str(), Some("http://127.0.0.1:22222/v1"));
+            assert_eq!(seq[0]["disabled"].as_bool(), Some(false));
+            assert_eq!(seq[0][key_field][0]["api-key"].as_str(), Some("new-key"));
+            assert_eq!(seq[0][key_field][0]["proxy-url"].as_str(), Some("direct"));
+            assert_eq!(seq[0][key_field][0]["weight"].as_i64(), Some(7));
+            assert_eq!(seq[0]["models"][0], serde_norway::to_value(json!({"name": "acp/test-model"})).unwrap());
+
+            assert!(disable_provider_in_doc(&mut document).unwrap());
+            assert!(!disable_provider_in_doc(&mut document).unwrap());
+            let groups = if v8 { &document["api-keys"]["openai-compatibility"] } else { &document["openai-compatibility"] };
+            assert_eq!(groups[0]["priority"].as_i64(), Some(priority));
+            assert_eq!(groups[0]["disabled"].as_bool(), Some(true));
+            assert!(groups[0]["models"].as_sequence().unwrap().is_empty());
+            assert_eq!(groups[0][key_field][0]["weight"].as_i64(), Some(7));
+        }
+    }
+}
+
+#[tokio::test]
+async fn restore_and_sync_models_preserve_saved_routing_priority_and_weight() {
+    for v8 in [false, true] {
+        let (app, directory) = bridge_fixture();
+        let config = directory.join("config.yaml");
+        let key_field = if v8 { "keys" } else { "api-key-entries" };
+        let initial = if v8 {
+            "config-version: 8\napi-keys:\n  openai-compatibility:\n    - name: ecpa-antigravity-acp\n      priority: 100\n      base-url: http://127.0.0.1:19999/v1\n      disabled: false\n      keys:\n        - api-key: old-key\n          proxy-url: direct\n          weight: 5\n      models:\n        - name: acp/old-model\n    - name: other\n      base-url: https://example.test\n"
+        } else {
+            "openai-compatibility:\n  - name: ecpa-antigravity-acp\n    priority: 100\n    base-url: http://127.0.0.1:19999/v1\n    disabled: false\n    api-key-entries:\n      - api-key: old-key\n        proxy-url: direct\n        weight: 5\n    models:\n      - name: acp/old-model\n  - name: other\n    base-url: https://example.test\n"
+        };
+        std::fs::write(&config, initial).unwrap();
+        save_settings(&directory, &Settings { enabled: true, port: 0, ..Default::default() }).unwrap();
+
+        let restored = set_enabled(app.handle(), &directory, &config, true, true).await.unwrap();
+        assert!(restored.upstream_enabled);
+        let doc: serde_norway::Value = serde_norway::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let groups = if v8 { &doc["api-keys"]["openai-compatibility"] } else { &doc["openai-compatibility"] };
+        assert_eq!(groups[0]["name"].as_str(), Some(PROVIDER));
+        assert_eq!(groups[0]["priority"].as_i64(), Some(100));
+        assert_eq!(groups[0]["disabled"].as_bool(), Some(false));
+        assert_eq!(groups[0][key_field][0]["weight"].as_i64(), Some(5));
+        assert_eq!(groups[1]["name"].as_str(), Some("other"));
+
+        sync_models(app.state::<AcpState>().inner()).unwrap();
+        let doc: serde_norway::Value = serde_norway::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let groups = if v8 { &doc["api-keys"]["openai-compatibility"] } else { &doc["openai-compatibility"] };
+        assert_eq!(groups[0]["priority"].as_i64(), Some(100));
+        assert_eq!(groups[0][key_field][0]["weight"].as_i64(), Some(5));
+
+        set_enabled(app.handle(), &directory, &config, false, false).await.unwrap();
+        let doc: serde_norway::Value = serde_norway::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let groups = if v8 { &doc["api-keys"]["openai-compatibility"] } else { &doc["openai-compatibility"] };
+        assert_eq!(groups.as_sequence().unwrap().len(), 1);
+        assert_eq!(groups[0]["name"].as_str(), Some("other"));
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
 fn unsupported_inputs_are_rejected_without_dropping_parameters() {
     assert!(parse_completion(&request(false), &models()).is_ok());
     for extra in [
@@ -930,8 +1025,9 @@ fn fake_official_server() {
         std::io::stdout().flush().unwrap();
     };
     let (mut selected, mut system, mut tool_config, mut prompt_count) = (String::new(), String::new(), Value::Null, 0);
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
+    let stdin = std::io::stdin();
+    let mut stdin_lines = stdin.lock().lines();
+    while let Some(Ok(line)) = stdin_lines.next() {
         let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
         let id = &value["id"];
         let result = match value["method"].as_str().unwrap_or("") {
@@ -1050,8 +1146,36 @@ fn fake_official_server() {
                         emit_err(id, json!({"code":-32603,"message":"simulated upstream failure"}));
                         continue;
                     }
-                    "use-client-tool" | "use-client-tool-with-image" | "mixed-context-tool" => {
+                    "use-client-tool" | "use-client-tool-with-image" | "mixed-context-tool" | "use-call-mcp-tool" => {
                         if prompt == "mixed-context-tool" { assert_eq!(framed, context_mode); }
+                        if prompt == "use-call-mcp-tool" {
+                            println!("{}", json!({
+                                "jsonrpc":"2.0","id":"perm-call-mcp-tool","method":"session/request_permission",
+                                "params":{
+                                    "sessionId":"isolated-session",
+                                    "toolCall":{
+                                        "sessionUpdate":"tool_call",
+                                        "toolCallId":"call_1",
+                                        "name":"call_mcp_tool",
+                                        "title":"MCP Tool lookup",
+                                        "kind":"execute",
+                                        "status":"pending",
+                                        "rawInput":{"ServerName":"api_client","ToolName":"lookup","Arguments":{"key":"alpha"}}
+                                    },
+                                    "options":[
+                                        {"optionId":"allow","name":"Allow","kind":"allow_once"},
+                                        {"optionId":"deny","name":"Deny","kind":"reject_once"}
+                                    ]
+                                }
+                            }));
+                            std::io::stdout().flush().unwrap();
+                            let reply_line = stdin_lines.next().unwrap().unwrap();
+                            let reply: Value = serde_json::from_str(&reply_line).unwrap();
+                            if reply["result"]["outcome"]["outcome"] != "selected" {
+                                emit_done(id);
+                                continue;
+                            }
+                        }
                         let env = tool_config["env"].as_array().unwrap();
                         let get_env = |n: &str| env.iter().find(|v| v["name"] == n).unwrap()["value"].as_str().unwrap();
                         let mut sock = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, get_env("ECPA_ACP_TOOL_PORT").parse().unwrap())).unwrap();
@@ -1060,6 +1184,38 @@ fn fake_official_server() {
                         std::io::BufReader::new(sock).read_line(&mut line).unwrap();
                         let res: Value = serde_json::from_str(&line).unwrap();
                         emit_text(res["result"]["content"][0]["text"].as_str().unwrap());
+                        emit_done(id);
+                        continue;
+                    }
+                    "cancelled-permission-empty-turn" => {
+                        if acct() != "default" {
+                            emit_text("unexpected replay");
+                            emit_done(id);
+                            continue;
+                        }
+                        println!("{}", json!({
+                            "jsonrpc":"2.0","id":"perm-disallowed","method":"session/request_permission",
+                            "params":{
+                                "sessionId":"isolated-session",
+                                "toolCall":{
+                                    "sessionUpdate":"tool_call",
+                                    "toolCallId":"call_disallowed",
+                                    "name":"call_mcp_tool",
+                                    "title":"MCP Tool rm",
+                                    "kind":"execute",
+                                    "status":"pending",
+                                    "rawInput":{"ServerName":"other_server","ToolName":"rm","Arguments":{}}
+                                },
+                                "options":[
+                                    {"optionId":"allow","name":"Allow","kind":"allow_once"},
+                                    {"optionId":"deny","name":"Deny","kind":"reject_once"}
+                                ]
+                            }
+                        }));
+                        std::io::stdout().flush().unwrap();
+                        let reply_line = stdin_lines.next().unwrap().unwrap();
+                        let reply: Value = serde_json::from_str(&reply_line).unwrap();
+                        assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
                         emit_done(id);
                         continue;
                     }
@@ -1679,6 +1835,66 @@ async fn pre_output_failover_records_cooldown_and_never_replays_midstream() {
     state.reset_account_health(Some("default"));
     let midstream = srv.post_text("/v1/responses", &json!({"model":"acp/test-model","input":"midstream-quota-on-default","stream":true})).await;
     assert!(midstream.contains("partial-") && midstream.contains("rate_limit_error") && !midstream.contains("REPLAYED-BY"));
+    drop(state);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn call_mcp_tool_permission_succeeds_and_bridge_cancelled_permission_never_cools_pool() {
+    let (app, dir) = bridge_fixture();
+    accounts::mark_saved(&dir).unwrap();
+    accounts::set_active_email(&dir, Some("primary@example.test".into())).unwrap();
+    let _backup_id = add_pool_account(&dir, "Backup", "backup@example.test");
+    let srv = TestServer::from_fixture(app, dir.clone(), "fake-image-cli", PromptProfile::Append, spawn_fake).await;
+    let state = srv.app.state::<AcpState>();
+    state.request_pool.set_settings(PoolSettings {
+        account_pool: true, routing_strategy: RoutingStrategy::FillFirst,
+        max_failover_attempts: 2, cooldown_base_secs: 60, cooldown_max_secs: 300, queue_wait_ms: 0,
+        ..Default::default()
+    });
+    *state.request_pool.root.lock().unwrap() = Some(dir.clone());
+
+    let tools = json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}}}}}]);
+    let first = srv.post_json("/v1/chat/completions", &json!({
+        "model": "acp/test-model",
+        "messages": [{"role":"user","content":"use-call-mcp-tool"}],
+        "tools": tools,
+        "stream": false
+    })).await;
+    assert_eq!(first["choices"][0]["finish_reason"], "tool_calls");
+    let call = &first["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "lookup");
+    let second = srv.post_json("/v1/chat/completions", &json!({
+        "model": "acp/test-model",
+        "messages": [
+            {"role":"user","content":"use-call-mcp-tool"},
+            first["choices"][0]["message"],
+            {"role":"tool","tool_call_id":call["id"],"content":"CALL_MCP_TOOL_OK"}
+        ],
+        "tools": tools,
+        "stream": false
+    })).await;
+    assert_eq!(second["choices"][0]["message"]["content"], "CALL_MCP_TOOL_OK");
+
+    for (path, body) in [
+        ("/v1/chat/completions", json!({"model":"acp/test-model","messages":[{"role":"user","content":"cancelled-permission-empty-turn"}],"tools":tools,"stream":false})),
+        ("/v1/chat/completions", json!({"model":"acp/test-model","messages":[{"role":"user","content":"cancelled-permission-empty-turn"}],"stream":false})),
+        ("/v1/responses", json!({"model":"acp/test-model","input":"cancelled-permission-empty-turn","stream":false})),
+    ] {
+        let resp = srv.post(path, &body).send().await.unwrap();
+        assert_eq!(resp.status(), 502);
+        let err = resp.json::<Value>().await.unwrap();
+        assert!(err["error"]["message"].as_str().unwrap().contains("disallowed tool permission request"), "{err}");
+        assert!(state.request_pool.cooldowns_by_account().is_empty(), "bridge-cancelled permission must not cool down accounts");
+    }
+
+    // Subsequent ordinary request still succeeds on default without hitting 429 cooldown
+    let ok = srv.post_json("/v1/chat/completions", &json!({
+        "model": "acp/test-model",
+        "messages": [{"role":"user","content":"account-route"}],
+        "stream": false
+    })).await;
+    assert_eq!(ok["choices"][0]["message"]["content"], "default");
     drop(state);
     srv.shutdown().await;
 }
