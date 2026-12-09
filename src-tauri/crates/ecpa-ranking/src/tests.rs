@@ -144,7 +144,7 @@ fn snapshot_builder_normalizes_merges_and_produces_stable_digest() {
     );
     assert_eq!(
         resolve_snapshot_model("gpt-5", "gpt-5-2025").as_deref(),
-        Some("gpt-5")
+        Some("gpt-5-2025")
     );
 
     let aggs = vec![
@@ -950,6 +950,35 @@ async fn get_status_with_refresh_bypasses_day_summary_cache() {
     let after = engine.get_status_with_refresh(&ctx, false).await.unwrap();
     assert_eq!(after.today.local_tokens, 4500);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_query_local_all_uses_usage_overview_and_local_prices() {
+    let dir = temp_test_dir("personal-ranking-local-source");
+    ecpa_usage::initialize_usage_storage_at(&dir).unwrap();
+    let conn = ecpa_usage::open_usage_database_at(&dir).unwrap();
+    let now = chrono::Local.with_ymd_and_hms(2026, 12, 9, 14, 0, 0).unwrap();
+    let time = now.timestamp_millis() - 60_000;
+    conn.execute("INSERT INTO model_prices (model,prompt_per_1m,prompt_configured,source) VALUES ('my-custom-model',2,1,'manual')", []).unwrap();
+    for (key, model, input, failed, canceled, generate) in [
+        ("matched", "catalog-model", 500, 0, 0, 1),
+        ("private", "my-custom-model", 80_000, 0, 0, 1),
+        ("failure", "my-custom-model", 0, 1, 0, 0),
+        ("cancel", "my-custom-model", 0, 1, 1, 0),
+    ] {
+        conn.execute("INSERT INTO usage_events (event_key,timestamp,timestamp_ms,local_hour,created_at,model,response_model,input_tokens,total_tokens,failed,canceled,generate)
+            VALUES (?1,'',?2,'','',?3,?3,?4,?4,?5,?6,?7)", params![key, time, model, input, failed, canceled, generate]).unwrap();
+    }
+    let all = super::local::compute_local_metrics(&dir, "today", "all", None, now).unwrap();
+    assert_eq!((&*all.total_tokens, &*all.request_count, &*all.success_rate), ("80500", "4", "66.67"));
+    assert_eq!(all.cost_usd.as_deref(), Some("0.16"));
+    let catalog = serde_json::json!({"models":[{"model_name":"catalog-model"}]});
+    let filtered = super::local::compute_local_metrics(&dir, "today", "filtered", Some(&catalog), now).unwrap();
+    assert_eq!((&*filtered.total_tokens, &*filtered.request_count), ("500", "1"));
+    let previous = super::local::compute_local_metrics(&dir, "yesterday", "all", None, now).unwrap();
+    assert_eq!((&*previous.total_tokens, &*previous.request_count), ("0", "0"));
+    drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

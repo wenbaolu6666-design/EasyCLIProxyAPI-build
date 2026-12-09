@@ -59,5 +59,19 @@ describe('personal local ranking', () => {
     expect(result.entries).toHaveLength(2);
     expect(result.entries[1].client_id).toBe('27');
     expect(result.entries[1].rank).toBe(2);
+    expect(result.my_entry?.reporting_clients).toContain('easy-cliproxyapi');
+  });
+
+  test('replaces the self values on every board with the supplied local totals, preserving peers', () => {
+    for (const board of ['overall', 'usage', 'cost', 'cache', 'ttft', 'success'] as const) {
+      const source = { ...leaderboard, board };
+      const result = applyPersonalRanking(source, metrics);
+      expect(result.my_entry?.details).toEqual({
+        total_tokens: metrics.total_tokens, request_count: metrics.request_count,
+        success_rate: metrics.success_rate, cache_read_rate: metrics.cache_read_rate,
+        ttft_mean_ms: metrics.ttft_mean_ms, latency_mean_ms: metrics.latency_mean_ms,
+      });
+      expect(result.entries.find(entry => entry.client_id === '1')).toBe(source.entries[0]);
+    }
   });
 });

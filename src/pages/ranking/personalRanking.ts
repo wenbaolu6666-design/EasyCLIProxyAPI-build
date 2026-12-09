@@ -4,7 +4,21 @@ import type {
   RankingLeaderboardResponse,
   RankingLocalMetrics,
   RankingPeriod,
+  RankingPersonalMode,
+  RankingStatus,
 } from '../../types/ranking';
+import { usagePreferences } from '../../services/usagePreferences';
+
+const PERSONAL_MODE_KEY = 'cpa-gui.usage-ranking-personal-mode.v1';
+
+export function loadPersonalMode(): RankingPersonalMode {
+  const saved = usagePreferences.getItem(PERSONAL_MODE_KEY);
+  return saved === 'official' || saved === 'local-filtered' ? saved : 'local-all';
+}
+
+export function savePersonalMode(mode: RankingPersonalMode) {
+  usagePreferences.setItem(PERSONAL_MODE_KEY, mode);
+}
 
 const clamp = (value: number, min = 0, max = 1) => Math.min(max, Math.max(min, value));
 
@@ -99,8 +113,9 @@ const better = (candidate: number | null, current: number | null, board: Ranking
 export function applyPersonalRanking(
   leaderboard: RankingLeaderboardResponse,
   metrics: RankingLocalMetrics,
+  seat?: RankingStatus | null,
 ): RankingLeaderboardResponse {
-  const clientId = leaderboard.my_client_id;
+  const clientId = leaderboard.my_client_id || seat?.client_id;
   if (!clientId) return leaderboard;
   const officialEntry = leaderboard.entries.find((entry) => entry.client_id === clientId) ?? leaderboard.my_entry ?? null;
   const metric = localMetric(metrics, leaderboard.board, leaderboard.entries, leaderboard.period);
@@ -112,12 +127,12 @@ export function applyPersonalRanking(
   const personalEntry: RankingLeaderboardEntry = {
     ...(officialEntry ?? {
       client_id: clientId,
-      display_name: '',
-      avatar_id: '1',
-      avatar_url: null,
-      reporting_clients: [],
+      display_name: seat?.display_name ?? '',
+      avatar_id: seat?.avatar_id ?? '1',
+      avatar_url: seat?.avatar_url ?? null,
       metric: '0',
     }),
+    reporting_clients: [...new Set([...(officialEntry?.reporting_clients ?? []), 'easy-cliproxyapi'])],
     rank,
     metric: metric === null ? '—' : leaderboard.board === 'usage' ? metrics.total_tokens : metric.toFixed(2),
     details: {
@@ -139,6 +154,7 @@ export function applyPersonalRanking(
   ];
   return {
     ...leaderboard,
+    my_client_id: clientId,
     entries,
     my_entry: personalEntry,
     total_entries: listed ? leaderboard.total_entries : leaderboard.total_entries + 1,

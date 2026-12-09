@@ -292,6 +292,10 @@ jobs:
         with:
           name: release-frontend
           path: dist
+      - name: Verify ranking snapshot queries
+        if: matrix.os == 'windows' && matrix.arch == 'amd64' && github.ref == 'refs/heads/WenPaul/ranking-client-sort'
+        working-directory: src-tauri
+        run: cargo test --locked --release -p ecpa-ranking --lib snapshot_
       - name: Build release binaries
         shell: bash
         env:

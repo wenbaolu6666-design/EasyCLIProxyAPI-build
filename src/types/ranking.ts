@@ -138,7 +138,7 @@ export interface RankingLocalMetrics {
   latency_samples: string;
   cost_usd: string | null;
   cost_complete: boolean;
-  matched_models: number;
+  matched_models: number | null;
   total_models: number;
   excluded_tokens: string;
   excluded_requests: string;

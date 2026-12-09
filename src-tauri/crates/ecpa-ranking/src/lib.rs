@@ -81,7 +81,7 @@ pub(crate) async fn get_ranking_local_metrics(
     let engine = ranking.engine.clone();
     let catalog = match mode.as_str() {
         "filtered" => Some(engine.get_model_catalog(&ctx).await.map_err(|e| e.to_rpc_string())?),
-        _ => engine.get_model_catalog(&ctx).await.ok(),
+        _ => None,
     };
     let root = ctx.db_root.clone();
     runtime::async_runtime::spawn_blocking(move || {

@@ -27,7 +27,7 @@ pub struct RankingLocalMetricsDto {
     pub latency_samples: String,
     pub cost_usd: Option<String>,
     pub cost_complete: bool,
-    pub matched_models: i64,
+    pub matched_models: Option<i64>,
     pub total_models: i64,
     pub excluded_tokens: String,
     pub excluded_requests: String,
@@ -195,10 +195,15 @@ fn period_range(
     let today = midnight(now.date_naive());
     let (start, end, closed) = match period {
         "today" => (today, now, false),
-        "yesterday" => (today - Duration::days(1), today, true),
+        "yesterday" => (
+            midnight(today.date_naive() - Duration::days(1)),
+            today,
+            true,
+        ),
         "week" => {
-            let monday = today - Duration::days((today.weekday().num_days_from_monday()) as i64);
-            (monday - Duration::days(7), monday, true)
+            let monday =
+                today.date_naive() - Duration::days(today.weekday().num_days_from_monday() as i64);
+            (midnight(monday - Duration::days(7)), midnight(monday), true)
         }
         "month" => {
             let first = NaiveDate::from_ymd_opt(now.year(), now.month(), 1).unwrap();
@@ -276,6 +281,63 @@ pub fn compute_local_metrics(
     let (start_ms, end_ms, start, end, _) = period_range(period, now)?;
     let conn = ecpa_usage::open_usage_database_at(root)?;
     let model_expr = "CASE WHEN lower(trim(COALESCE(response_model, ''))) NOT IN ('', 'unknown') THEN response_model ELSE model END";
+    if mode == "all" {
+        let through =
+            DateTime::from_timestamp_millis(end_ms).ok_or("invalid local ranking end time")?;
+        let overview =
+            ecpa_usage::usage_overview_for_window(&conn, start.to_rfc3339(), through.to_rfc3339())?;
+        let timing_sql = format!("SELECT COUNT(DISTINCT {model_expr}),
+            SUM(CASE WHEN failed=0 AND canceled=0 AND generate!=0 AND ttft_ms BETWEEN 1 AND 3600000 THEN ttft_ms END),
+            COUNT(CASE WHEN failed=0 AND canceled=0 AND generate!=0 AND ttft_ms BETWEEN 1 AND 3600000 THEN 1 END),
+            SUM(CASE WHEN failed=0 AND canceled=0 AND generate!=0 AND latency_ms BETWEEN 1 AND 3600000 THEN latency_ms END),
+            COUNT(CASE WHEN failed=0 AND canceled=0 AND generate!=0 AND latency_ms BETWEEN 1 AND 3600000 THEN 1 END)
+            FROM usage_events WHERE timestamp_ms BETWEEN ?1 AND ?2");
+        let (models, ttft_sum, ttft_samples, latency_sum, latency_samples): (
+            i64,
+            Option<i64>,
+            i64,
+            Option<i64>,
+            i64,
+        ) = conn
+            .query_row(&timing_sql, params![start_ms, end_ms], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map_err(|error| format!("Failed to read local timing samples: {error}"))?;
+        return Ok(RankingLocalMetricsDto {
+            period: period.into(),
+            mode: mode.into(),
+            start: start.to_rfc3339(),
+            end: end.to_rfc3339(),
+            total_tokens: overview.total_tokens.to_string(),
+            input_tokens: overview.input_tokens.to_string(),
+            output_tokens: overview.output_tokens.to_string(),
+            reasoning_tokens: overview.reasoning_tokens.to_string(),
+            cache_read_tokens: overview.cache_read_tokens.to_string(),
+            cache_write_tokens: overview.cache_creation_tokens.to_string(),
+            request_count: overview.total_requests.to_string(),
+            success_count: overview.success_count.to_string(),
+            success_rate: format!("{:.2}", overview.success_rate),
+            cache_read_rate: (overview.input_tokens > 0)
+                .then(|| format!("{:.2}", overview.cache_hit_rate * 100.0)),
+            ttft_mean_ms: mean(ttft_sum.unwrap_or(0), ttft_samples),
+            ttft_samples: ttft_samples.to_string(),
+            latency_mean_ms: mean(latency_sum.unwrap_or(0), latency_samples),
+            latency_samples: latency_samples.to_string(),
+            cost_usd: (overview.priced_requests > 0)
+                .then(|| format!("{:.2}", overview.estimated_cost)),
+            cost_complete: overview.priced_requests == overview.total_requests,
+            matched_models: None,
+            total_models: models,
+            excluded_tokens: "0".into(),
+            excluded_requests: "0".into(),
+        });
+    }
     let sql = format!(
         r#"
         SELECT {model_expr} AS raw_model,
@@ -429,7 +491,7 @@ pub fn compute_local_metrics(
             None
         },
         cost_complete,
-        matched_models,
+        matched_models: Some(matched_models),
         total_models,
         excluded_tokens: excluded_tokens.to_string(),
         excluded_requests: excluded_requests.to_string(),
