@@ -33,9 +33,12 @@ const path = require('node:path');
     assert.equal(await pg.getByRole('combobox', { name: '联网搜索' }).inputValue(), '');
     assert.match(await pg.getByRole('combobox', { name: '联网搜索' }).locator('option:checked').textContent(), /禁用|关闭|停用/);
     assert.equal(await task.getByRole('combobox', { name: '思考模式' }).inputValue(), 'false');
-    await pg.scrollIntoViewIfNeeded();
+    const groups = dialog.getByRole('navigation', { name: '配置分组' });
+    await groups.getByRole('button', { name: 'Playground' }).click();
+    assert.equal(await pg.getByRole('heading').evaluate(node => node === document.activeElement), true);
     await page.screenshot({ path: path.join(output, 'playground.png'), animations: 'disabled' });
-    await task.scrollIntoViewIfNeeded();
+    await groups.getByRole('button', { name: '新建任务' }).click();
+    assert.equal(await task.getByRole('heading').evaluate(node => node === document.activeElement), true);
     await page.screenshot({ path: path.join(output, 'task.png'), animations: 'disabled' });
 
     const temperature = pg.getByRole('spinbutton', { name: /随机性/ });

@@ -125,6 +125,7 @@ export function PluginConfigDialog({ plugin, onClose, onSaved }: { plugin: Plugi
       ? value === '' ? '' : String(value === true)
       : typeof original[field.name] === 'boolean' ? String(value === true) : '';
     const useDefault = localized(['使用默认值', 'Use default']);
+    const inheritedLabel = studio ? localized(['沿用默认', 'Inherit default']) : pt('inherit');
     const chosen = textVal.trim() ? Number(textVal) : range?.initial;
     const slide = range && typeof chosen === 'number' && Number.isFinite(chosen)
       ? Math.min(range.max, Math.max(range.min, chosen))
@@ -144,12 +145,12 @@ export function PluginConfigDialog({ plugin, onClose, onSaved }: { plugin: Plugi
         ) : type === 'boolean' ? (
           <Select {...props} value={boolSelection} onChange={e => changeField(field.name, e.currentTarget.value === '' ? '' : e.currentTarget.value === 'true')}>
             <option value="" disabled={!studio}>{typeof inherited === 'boolean'
-              ? pt('inherit') + ' · ' + t(inherited ? 'common.enable' : 'common.disable') : pt('inherit')}</option>
+              ? inheritedLabel + ' · ' + t(inherited ? 'common.enable' : 'common.disable') : inheritedLabel}</option>
             <option value="true">{t('common.enable')}</option><option value="false">{t('common.disable')}</option>
           </Select>
         ) : type === 'enum' ? (
           <Select {...props} value={textVal} onChange={e => changeField(field.name, e.currentTarget.value)}>
-            <option value="">{pt('inherit')}{typeof inherited === 'string' ? ' · ' + effortLabel(inherited) : ''}</option>
+            <option value="">{inheritedLabel}{typeof inherited === 'string' ? ' · ' + effortLabel(inherited) : ''}</option>
             {textVal && !field.enumValues.includes(textVal) ? <option value={textVal}>{textVal}</option> : null}
             {field.enumValues.map(opt => <option key={opt} value={opt}>{studio ? effortLabel(opt) : opt}</option>)}
           </Select>
@@ -168,6 +169,14 @@ export function PluginConfigDialog({ plugin, onClose, onSaved }: { plugin: Plugi
       <button type="button" className="icon-button quiet" disabled={saving} onClick={close} aria-label={t('common.close')}><X size={18} /></button>
     </header>
     <form ref={formRef} onSubmit={e => { e.preventDefault(); void save(); }} noValidate>
+      {studioModes && draft ? <nav className="studio-config-links" aria-label={localized(['配置分组', 'Configuration sections'])}>
+        {studioGroups.map(group => <button key={group.key} type="button" className="secondary-button compact-button"
+          onClick={() => {
+            const heading = document.getElementById(id + '-' + group.key);
+            heading?.scrollIntoView({ block: 'start' });
+            heading?.focus({ preventScroll: true });
+          }}>{localized(group.title)}</button>)}
+      </nav> : null}
       <div className="plugin-config-body">
         {loading ? <Notice className="plugin-config-loading" tone="info" variant="text" icon={false}><LoaderCircle size={20} className="spin" />{t('common.loading')}</Notice> : draft ? <fieldset disabled={saving}>
           <div className="plugin-config-common">
@@ -184,7 +193,7 @@ export function PluginConfigDialog({ plugin, onClose, onSaved }: { plugin: Plugi
           {studioModes ? <div className="studio-config-groups">
             <p>{localized(['设置按模型后缀生效，单次请求中的显式参数优先。', 'Settings apply by model suffix. Explicit parameters in a request take precedence.'])}</p>
             {studioGroups.map(group => <section className="studio-config-group" key={group.key} aria-labelledby={id + '-' + group.key}>
-              <h3 id={id + '-' + group.key}>{localized(group.title)}</h3>
+              <h3 id={id + '-' + group.key} tabIndex={-1}>{localized(group.title)}</h3>
               <p>{localized(group.hint)}</p>
               <div className="studio-config-fields">{group.fields.map(field => renderField(field, fields.indexOf(field)))}</div>
             </section>)}
