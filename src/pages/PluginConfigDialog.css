@@ -45,8 +45,19 @@
 .plugin-config-field code { padding: 2px 7px; border-radius: var(--radius-sm); background: var(--bg-secondary); }
 .plugin-config-field :is(input, select, textarea):focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
 .plugin-config-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.studio-config-groups { display: grid; gap: 14px; margin-top: 22px; }
+.studio-config-groups > p, .studio-config-group > p { margin: 0; font-size: var(--font-size-caption); line-height: 1.6; color: var(--color-text-tertiary); }
+.studio-config-group { display: grid; gap: 8px; padding: 15px; border: 1px solid var(--color-border-default); border-radius: var(--radius-md); }
+.studio-config-group h3 { margin: 0; font-size: var(--font-size-body); }
+.studio-config-fields { display: grid; gap: 14px; margin-top: 5px; }
+.studio-config-number { display: grid; grid-template-columns: minmax(66px, 1fr) minmax(68px, 90px) auto; gap: 10px; align-items: center; }
+.studio-config-number input[type='range'] { min-width: 0; padding: 0; border: 0; background: transparent; accent-color: var(--primary-color); }
+.studio-config-number input[type='number'] { font-variant-numeric: tabular-nums; }
+.studio-config-number > button { white-space: nowrap; min-height: 34px; }
 @media (max-width: 560px) {
   .plugin-config-dialog .config-dialog-heading, .plugin-config-body, .plugin-config-footer { padding: 16px; }
   .plugin-config-actions button { flex: 1; }
+  .studio-config-number { gap: 7px; }
+  .studio-config-number > button { min-height: 32px; padding-inline: 7px; }
 }
 }

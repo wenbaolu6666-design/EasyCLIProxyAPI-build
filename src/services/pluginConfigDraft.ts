@@ -53,7 +53,7 @@ export function buildPluginConfigPatch(
     if (field.name === 'enabled' || field.name === 'priority' || !hasOwn(draft.touchedFields, field.name) || draft.touchedFields[field.name] !== true) continue;
     const type = normalizePluginConfigFieldType(field);
     const val = draft.values[field.name];
-    if (type === 'boolean') { patch[field.name] = val === true; continue; }
+    if (type === 'boolean') { patch[field.name] = val === '' ? null : val === true; continue; }
     const raw = typeof val === 'string' ? val : '';
     if (!['enum', 'number', 'integer', 'array', 'object'].includes(type)) { patch[field.name] = raw === '' ? null : raw; continue; }
     const text = raw.trim();
