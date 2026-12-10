@@ -45,7 +45,7 @@ import { formatDate, managementApi, readBoolean, readString, responseList } from
 import { modelMatchesRule, normalizeOAuthExcludedRules, openOAuthModelNames, setOAuthModelsExcluded, type OAuthModelDefinition } from '../services/oauthModels';
 import { loadOAuthModelSettings, saveOAuthModelSettings, type OAuthModelSettings, type OAuthModelTarget } from '../services/oauthModelSettings';
 import { useRuntimeCapabilities } from '../services/platform';
-import { findPluginLogo, resolveProviderIcon } from '../services/pluginLogos';
+import { findPluginLogo, findPluginProviderName, resolveProviderIcon } from '../services/pluginLogos';
 import { captureQuotaCacheGeneration, getQuotaCacheSnapshot, pruneQuotaCache, updateQuotaCache, useQuotaCache } from '../services/quotaCache';
 import { commitFetchedQuota } from '../services/quotaEnrichment';
 import { estimateCredentialCardHeight, lowestQuotaRow } from '../services/quotaLayout';
@@ -80,10 +80,9 @@ const STATUS_FILTER_OPTIONS = [['all', 'authFiles.filter.allStatuses'], ['enable
 const credentialColumns: StackedColumns = { stacked: { minWidth: 420, gap: 12 }, compact: { minWidth: 280, gap: 8 } };
 
 const providerKey = (file: AuthFile) => normalizeOAuthProvider(readString(file, 'provider', 'type', 'account_type'));
-const providerName = (file: AuthFile) => {
-  const value = providerKey(file);
-  return PROVIDER_LABELS[value] ?? (value ? value.charAt(0).toUpperCase() + value.slice(1) : translate(getCurrentLocale(), 'authFiles.unknownProvider'));
-};
+const providerName = (key: string, plugins: ReturnType<typeof usePluginList>, pluginHint?: string) =>
+  PROVIDER_LABELS[key] ?? findPluginProviderName(plugins, key, pluginHint)
+  ?? (key ? key.charAt(0).toUpperCase() + key.slice(1) : translate(getCurrentLocale(), 'authFiles.unknownProvider'));
 const hasQuota = (file: AuthFile) => Boolean(quotaProviderForFile(file));
 const isProblemFile = (file: AuthFile, signInRequiredKeys: Set<string>) =>
   !readBoolean(file, 'disabled') && (['error', 'warning'].includes(authFileHealth(file).tone) || (Array.isArray(file.cooldowns) && file.cooldowns.length > 0) || signInRequiredKeys.has(quotaKey(file)));
@@ -114,7 +113,7 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
   const [layout, setLayout] = useCardLayout('cpa-gui.auth-files-layout.v1');
   const [openGlances, toggleGlance] = useExpandedCards();
   const settledHeight = useSettledHeights();
-  const [providerFilter, setProviderFilter] = useState(() => (initialProvider ? providerName({ provider: initialProvider }) : 'all'));
+  const [providerFilter, setProviderFilter] = useState(() => normalizeOAuthProvider(initialProvider ?? '') || 'all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(initialStatusFilter ?? 'all');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -143,13 +142,17 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
   const oauthModelRequestRef = useRef(0);
   const oauthModelSaveRef = useRef(false);
   const plugins = usePluginList();
+  const credentialProviderName = useCallback((file: AuthFile) =>
+    providerName(providerKey(file), plugins, readString(file, 'quota_plugin_id', 'quotaPluginId')), [plugins]);
 
   const shownName = privacy.credentialName;
   const shownNameFor = (name: string) => privacy.text(name, authFileIdentities(files.find((f) => fileName(f) === name) ?? {}));
   const oauthModels = oauthModal?.settings?.models ?? [];
   const oauthExcludedRules = useMemo(() => normalizeOAuthExcludedRules((oauthModal?.rulesText ?? '').split(/\r?\n/)), [oauthModal?.rulesText]);
   const excludedOauthModelCount = oauthModels.length - openOAuthModelNames(oauthModels, oauthExcludedRules).size;
-  const oauthModelProviders = useMemo(() => oauthModelProvidersFromAuthFiles(files).map((provider) => ({ provider, label: providerName({ provider }) })).sort((a, b) => a.label.localeCompare(b.label)), [files]);
+  const oauthModelProviders = useMemo(() => oauthModelProvidersFromAuthFiles(files)
+    .map(provider => ({ provider, label: providerName(provider, plugins) }))
+    .sort((a, b) => a.label.localeCompare(b.label)), [files, plugins]);
 
   const loadFiles = useCallback(async (showLoading = true) => {
     const requestId = ++fileRequestRef.current;
@@ -255,7 +258,6 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
     return () => { mountedRef.current = false; fileRequestRef.current += 1; };
   }, [loadFiles]);
 
-  const providers = useMemo(() => Array.from(new Set(files.map(providerName))).sort((a, b) => a.localeCompare(b)), [files]);
   const tags = useMemo(() => [...new Set(files.flatMap((f) => normalizeAuthFileTags(f.tags)))].sort((a, b) => a.localeCompare(b)), [files]);
   const tagCounts = useMemo(() => countAuthFileTags(files), [files]);
   const untaggedCount = useMemo(() => files.filter((f) => !normalizeAuthFileTags(f.tags).length).length, [files]);
@@ -267,16 +269,16 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
   const visibleFiles = useMemo(() => {
     const query = filter.trim().toLowerCase();
     return files.filter((file) => {
-      if (providerFilter !== 'all' && providerName(file) !== providerFilter) return false;
+      if (providerFilter !== 'all' && providerKey(file) !== providerFilter) return false;
       const disabled = readBoolean(file, 'disabled');
       const statusOk = statusFilter === 'all' || (statusFilter === 'disabled' && disabled) || (statusFilter === 'enabled' && !disabled)
         || (statusFilter === 'runtime' && isRuntimeOnly(file)) || (statusFilter === 'problem' && isProblemFile(file, signInRequiredKeys));
       if (!statusOk) return false;
       const fileTags = normalizeAuthFileTags(file.tags);
       if (untaggedOnly ? fileTags.length > 0 : Boolean(tagFilter) && !fileTags.includes(tagFilter)) return false;
-      return !query || [fileName(file), providerName(file), readString(file, 'email', 'account', 'label'), readString(file, 'note'), readString(file, 'prefix'), ...fileTags].join(' ').toLowerCase().includes(query);
+      return !query || [fileName(file), providerKey(file), credentialProviderName(file), readString(file, 'email', 'account', 'label'), readString(file, 'note'), readString(file, 'prefix'), ...fileTags].join(' ').toLowerCase().includes(query);
     });
-  }, [files, filter, providerFilter, signInRequiredKeys, statusFilter, tagFilter, untaggedOnly]);
+  }, [files, filter, providerFilter, credentialProviderName, signInRequiredKeys, statusFilter, tagFilter, untaggedOnly]);
 
   const pageCount = Math.max(1, Math.ceil(visibleFiles.length / pageSize));
   const currentPage = Math.min(page, pageCount);
@@ -287,7 +289,7 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
 
   const openCredentialModels = (file: AuthFile) => {
     const name = fileName(file);
-    if (isOAuthCredentialFile(file)) void openOauthModelSettings({ provider: providerKey(file), label: providerName(file), scope: 'credential', name });
+    if (isOAuthCredentialFile(file)) void openOauthModelSettings({ provider: providerKey(file), label: credentialProviderName(file), scope: 'credential', name });
     else setModelViewName(name);
   };
   const copyWithFeedback = async (value: string, setter: (v: string) => void, onFail: () => void) => {
@@ -375,20 +377,20 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
   const providerPills = useMemo(() => {
     const counts = new Map<string, { label: string; rawKey: string; count: number; pluginHint?: string }>();
     files.forEach((file) => {
-      const label = providerName(file);
-      const existing = counts.get(label);
+      const key = providerKey(file);
+      const existing = counts.get(key);
       if (existing) existing.count += 1;
-      else counts.set(label, { label, rawKey: providerKey(file), count: 1, pluginHint: readString(file, 'quota_plugin_id', 'quotaPluginId') || undefined });
+      else counts.set(key, { label: credentialProviderName(file), rawKey: key, count: 1, pluginHint: readString(file, 'quota_plugin_id', 'quotaPluginId') || undefined });
     });
     return Array.from(counts.values()).sort((a, b) => a.label.localeCompare(b.label));
-  }, [files]);
-  const providerPillItems = useMemo(() => providerPills.map((item) => ({ key: item.label, label: item.label, count: item.count, icon: providerPillIcon(item.rawKey, item.pluginHint, plugins) })), [providerPills, plugins]);
+  }, [files, credentialProviderName]);
+  const providerPillItems = useMemo(() => providerPills.map((item) => ({ key: item.rawKey, label: item.label, count: item.count, icon: providerPillIcon(item.rawKey, item.pluginHint, plugins) })), [providerPills, plugins]);
 
   const toolsMenuItems = useMemo<DropdownMenuItem[]>(() => [
     {
       key: 'oauth-models', label: t('authFiles.models.toolbarButton'), icon: <Settings2 size={14} aria-hidden="true" />,
       disabled: loading || busy || Boolean(oauthModal?.saving) || oauthModelProviders.length === 0,
-      onSelect: () => { const p = oauthModelProviders.find((item) => item.label === providerFilter) ?? oauthModelProviders[0]; if (p) void openOauthModelSettings({ ...p, scope: 'provider' }); },
+      onSelect: () => { const p = oauthModelProviders.find((item) => item.provider === providerFilter) ?? oauthModelProviders[0]; if (p) void openOauthModelSettings({ ...p, scope: 'provider' }); },
     },
     ...(capabilities.canOpenFileManager ? [{ key: 'open-dir', label: t('authFiles.openDirectory'), icon: <FolderOpen size={14} aria-hidden="true" />, disabled: busy, onSelect: () => { void openAuthFilesDirectory(); } } satisfies DropdownMenuItem] : []),
     { key: 'quota-overview', label: t('ui.ux.openQuotaOverview'), icon: <Gauge size={14} aria-hidden="true" />, separatorBefore: true, onSelect: () => { window.dispatchEvent(new CustomEvent('app:navigate', { detail: 'quota' })); } },
@@ -457,7 +459,7 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
             ) : null}
             <Select value={providerFilter} onChange={(e) => setProviderFilter(e.currentTarget.value)} aria-label={t('authFiles.filter.allProviders')}>
               <option value="all">{t('authFiles.filter.allProviders')}</option>
-              {providers.map((p) => <option key={p} value={p}>{p}</option>)}
+              {providerPills.map(p => <option key={p.rawKey} value={p.rawKey}>{p.label}</option>)}
             </Select>
             <Select value={statusFilter} onChange={(e) => setStatusFilter(e.currentTarget.value as StatusFilter)} aria-label={t('authFiles.filter.allStatuses')}>
               {STATUS_FILTER_OPTIONS.map(([v, k]) => <option key={v} value={v}>{t(k)}</option>)}
@@ -530,7 +532,7 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
                               {lowest ? <span title={`${lowest.label} · ${t('authFiles.settings.quotaRemaining')}`}>{lowest.label} {Math.round(Math.max(0, Math.min(100, lowest.remainingPercent ?? 0)))}%</span> : null}
                             </span>
                           ) : null}
-                          <span className="auth-card-filename" title={displayName}>{identity ? displayName : providerName(file)}</span>
+                          <span className="auth-card-filename" title={displayName}>{identity ? displayName : credentialProviderName(file)}</span>
                           {fileTags.length > 0 ? (
                             <div className="auth-card-tags-container">
                               <div className="auth-file-tags" role="group" aria-label={t('authFiles.tags.label')}>
@@ -635,7 +637,7 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
         const targetQuotaProvider = quotaProviderForFile(detailFile);
         const targetCooldownIndex = authFileCooldownResetIndex(detailFile);
         return (
-          <AuthFileDetailDrawer id={`auth-file-details-${encodeURIComponent(targetKey)}`} file={detailFile} providerLabel={providerName(detailFile)}
+          <AuthFileDetailDrawer id={`auth-file-details-${encodeURIComponent(targetKey)}`} file={detailFile} providerLabel={credentialProviderName(detailFile)}
             iconNode={renderCredentialIcon(detailFile, plugins, 36)} quota={targetQuota} initialTab={detailTarget.tab}
             initialHistory={historyByKey[targetKey]} initialWindows={windowsByKey[targetKey]} receivedAtMs={receivedAtMs} observedAt={observedAt}
             busy={busy} copied={copied === targetName} needsSignIn={signInRequiredKeys.has(targetKey)} signingIn={reauth.pending === targetName}

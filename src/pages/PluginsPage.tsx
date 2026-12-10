@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Download, ExternalLink, Folder, LogIn, Puzzle, RefreshCw, Settings2, Trash2 } from "lucide-react";
+import { Check, ChevronRight, Download, ExternalLink, Folder, LogIn, Puzzle, RefreshCw, Settings2, Trash2 } from "lucide-react";
 import { FloatingNotice, useAppNotice } from "../appNotice";
 import { Button, IconButton } from "../components/Button";
 import { useConfirmation } from "../components/ConfirmationDialog";
@@ -13,6 +13,8 @@ import { Switch } from "../components/Switch";
 import { Tabs } from "../components/Tabs";
 import { useI18n } from "../i18n";
 import { pluginText } from "../i18n/plugins";
+import type { OAuthAccountSummary } from "../services/authFiles";
+import { pluginOAuthAccounts } from "../services/pluginOAuthProviders";
 import { openExternalUrl } from "../services/appSettings";
 import { restartCoreProcess } from "../services/coreLifecycle";
 import { openCoreLogsDirectory } from "../services/coreSettings";
@@ -28,10 +30,11 @@ import {
 import { EcpaPluginsPage, PluginResultsBar } from "./EcpaPluginsPage";
 import { PluginConfigDialog } from "./PluginConfigDialog";
 import { PluginInstallDialog } from "./PluginInstallDialog";
+import { OAuthAccountPreview } from "./OAuthAccountPreview";
 import { PluginOAuthDialog } from "./PluginOAuthDialog";
 import { GitHubTokenHint, isGitHubRateLimit } from "./PluginRateLimitHint";
 import { PluginSettingsPanel } from "./PluginSettingsPanel";
-import { errorMessage, PluginRestartNotice, PluginStoreCard, useCopiedId, useTagSelection } from "./PluginShared";
+import { errorMessage, fetchOAuthAccounts, PluginRestartNotice, PluginStoreCard, useCopiedId, useTagSelection } from "./PluginShared";
 import "./PluginsPage.css";
 
 export type PluginPageTab = "installed" | "store" | "ecpa" | "settings";
@@ -77,6 +80,18 @@ export function PluginsPage({ discoveredPlugins = [], discoveredUpdates = {}, in
   const [configPlugin, setConfigPlugin] = useState<PluginListEntry | null>(null);
   const [installEntry, setInstallEntry] = useState<PluginStoreEntry | null>(null);
   const [oauthPlugin, setOAuthPlugin] = useState<PluginListEntry | null>(null);
+  const [accounts, setAccounts] = useState<Map<string, OAuthAccountSummary[]> | null>(null);
+  const accountRequest = useRef(0);
+  const loadAccounts = useCallback(async () => {
+    const request = ++accountRequest.current;
+    const next = await fetchOAuthAccounts();
+    if (request === accountRequest.current) setAccounts(next);
+  }, []);
+  useEffect(() => {
+    if (tab !== "installed") return;
+    void loadAccounts();
+    return () => { ++accountRequest.current; };
+  }, [tab, loadAccounts]);
   const [restartRequired, setRestartRequired] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const requests = useRef(0), mounted = useRef(false), pending = useRef(false), tabRef = useRef(tab);
@@ -347,6 +362,12 @@ export function PluginsPage({ discoveredPlugins = [], discoveredUpdates = {}, in
               const verText = update ? `${update.installedVersion || curVer} → ${update.version}` : [curVer, storeEntry?.version && !storeEntry.updateAvailable ? pt("upToDate") : undefined].filter(Boolean).join(" · ");
               const meta = [verText, plugin.metadata?.author || storeEntry?.author].filter(Boolean).join(" · ");
               const resources = collectPluginResourceEntries([plugin]);
+              const providerAccounts = accounts ? pluginOAuthAccounts(plugin, accounts) : [];
+              const accountProviders = new Set(providerAccounts.map(account => account.provider));
+              const openAccounts = () => {
+                const provider = accountProviders.size === 1 ? providerAccounts[0]?.provider : undefined;
+                window.dispatchEvent(new CustomEvent("app:navigate", { detail: { page: "auth-files", provider } }));
+              };
               const removeLabel = `${pt(isInst ? "remove" : "removeConfig")} ${getPluginTitle(plugin)}`;
               return (
                 <article className="surface-card plugin-card plugin-local-card" key={plugin.id}>
@@ -360,6 +381,14 @@ export function PluginsPage({ discoveredPlugins = [], discoveredUpdates = {}, in
                   {meta && <p className="plugin-meta" title={meta}>{meta}</p>}
                   {plugin.path && <p className="plugin-path" title={plugin.path}>{plugin.path}</p>}
                   {resources.length > 0 && <div className="plugin-menus">{resources.map(e => <button key={e.menuIndex} title={e.description} className="secondary-button small-button" disabled={locked} onClick={() => openResource(e)}><ExternalLink size={14} />{e.label}</button>)}</div>}
+                  {providerAccounts.length > 0 && <div className="plugin-account-summary">
+                    <button type="button" className="secondary-button small-button" onClick={openAccounts}
+                      title={t("oauth.accounts.view", { provider: getPluginTitle(plugin) })}>
+                      {providerAccounts.length === 1 ? t("oauth.accounts.one") : t("oauth.accounts.count", { count: providerAccounts.length })}
+                      <ChevronRight size={14} aria-hidden="true" />
+                    </button>
+                    <OAuthAccountPreview accounts={providerAccounts} providerName={getPluginTitle(plugin)} onOpenAuthFiles={openAccounts} />
+                  </div>}
                   <div className="plugin-card-actions">
                     {isInst && (update
                       ? <button className="primary-button compact-button" disabled={locked || (update.authRequired && !update.authConfigured)} onClick={() => setInstallEntry(update)}><Download size={15} />{pt(update.authRequired && !update.authConfigured ? "authMissing" : "update")}</button>
@@ -399,7 +428,7 @@ export function PluginsPage({ discoveredPlugins = [], discoveredUpdates = {}, in
       </div>
       {configPlugin && <PluginConfigDialog plugin={configPlugin} onClose={() => setConfigPlugin(null)} onSaved={() => { notice.showNotice(pt("saved")); void load(); }} />}
       {installEntry && <PluginInstallDialog key={installEntry.storeId} entry={installEntry} onClose={() => setInstallEntry(null)} onInstalled={installed} />}
-      {oauthPlugin && <PluginOAuthDialog plugin={oauthPlugin} onClose={() => setOAuthPlugin(null)} onCompleted={() => { notice.showNotice(pt("authorized")); void load(); }} />}
+      {oauthPlugin && <PluginOAuthDialog plugin={oauthPlugin} onClose={() => setOAuthPlugin(null)} onCompleted={() => { notice.showNotice(pt("authorized")); void load(); void loadAccounts(); }} />}
       {confirmationDialog}<FloatingNotice notice={notice.notice} onDismiss={notice.clearNotice} />
     </div>
   );

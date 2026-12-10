@@ -27,7 +27,7 @@ import { canReauthenticate, credentialsNeedingSignIn, observeCredentialSignIn } 
 import { buildWindowUsageDisplay, useCredentialQuotaUsage, type QuotaWindowUsageEntry } from '../services/credentialWindowUsage';
 import { managementApi, normalizeAuthIndex, readBoolean, readString, responseList } from '../services/managementApi';
 import { credentialQuotaPlugin } from '../services/pluginCredentialQuota';
-import { findPluginLogo } from '../services/pluginLogos';
+import { findPluginLogo, findPluginProviderName } from '../services/pluginLogos';
 import { buildProviderPills, providerPillKey } from '../services/providerPills';
 import { canResetQuota, hasPendingClaudeReset } from '../services/quotaActions';
 import { captureQuotaCacheGeneration, getQuotaCacheSnapshot, pruneQuotaCache, updateQuotaCache, useQuotaCache } from '../services/quotaCache';
@@ -222,7 +222,12 @@ export function QuotaPage() {
     .sort((a, b) => (PROVIDER_ORDER.get(a.provider) ?? PROVIDER_ORDER.size) - (PROVIDER_ORDER.get(b.provider) ?? PROVIDER_ORDER.size)),
   [files, quotas]);
   const providerPills = useMemo(() => buildProviderPills(files, (f) => quotaPillKey(f, quotaProviderForFile(f))), [files]);
-  const providerPillItems = useMemo(() => providerPills.map((p) => ({ key: p.key, label: p.label, count: p.count, icon: providerPillIcon(p.key, p.pluginHint, plugins) })), [providerPills, plugins]);
+  const providerPillItems = useMemo(() => providerPills.map(p => ({
+    key: p.key,
+    label: (Object.prototype.hasOwnProperty.call(providerMeta, p.key) ? undefined : findPluginProviderName(plugins, p.key, p.pluginHint)) ?? p.label,
+    count: p.count,
+    icon: providerPillIcon(p.key, p.pluginHint, plugins),
+  })).sort((a, b) => a.label.localeCompare(b.label)), [providerPills, plugins]);
   const activeCategory = category !== 'all' && providerPills.some((p) => p.key === category) ? category : 'all';
   const filteredRows = useMemo(() => sortQuotaRows(filterQuotaRows(activeCategory === 'all' ? quotaItems : quotaItems.filter((item) => item.pillKey === activeCategory), search), sortMode, nextRecoveryMs), [activeCategory, quotaItems, search, sortMode]);
   const isQuotaFiltered = activeCategory !== 'all' || Boolean(search.trim());
@@ -322,7 +327,8 @@ export function QuotaPage() {
       )}
       {detailKey && detailFile ? (
         <AuthFileDetailDrawer id={`quota-detail-${encodeURIComponent(detailKey)}`} file={detailFile}
-          providerLabel={detailProvider && detailProvider !== 'plugin' ? providerMeta[detailProvider].label : detailProviderId || t('quota.pluginCategory')}
+          providerLabel={detailProvider && detailProvider !== 'plugin' ? providerMeta[detailProvider].label
+            : (findPluginProviderName(plugins, detailProviderId, credentialQuotaPlugin(detailFile)) ?? detailProviderId) || t('quota.pluginCategory')}
           iconNode={renderProviderIcon(detailProvider, detailProviderId, detailFile, plugins, 'provider-logo', 34)}
           quota={detailQuota} initialTab="quota" initialWindows={windowsByKey[detailKey]} receivedAtMs={filesLoadedAtMs}
           busy={refreshing} copied={copiedName === detailRawName} needsSignIn={signInRequiredKeys.has(detailKey)}
@@ -349,6 +355,8 @@ export const QuotaCard = memo(function QuotaCard({ file, quota, windowUsage, onR
   const provider = quotaProviderForFile(file);
   const providerId = String(file.provider ?? file.type ?? '').toLowerCase();
   const plugins = usePluginList();
+  const pluginProviderName = provider === 'plugin'
+    ? findPluginProviderName(plugins, providerId, credentialQuotaPlugin(file)) : undefined;
   const privacy = usePrivacyMask();
   const name = privacy.credentialName(file);
   const rawNote = readString(file, 'note');
@@ -413,6 +421,7 @@ export const QuotaCard = memo(function QuotaCard({ file, quota, windowUsage, onR
           </div>
         ) : null}
         <div className="quota-plan">
+          {pluginProviderName ? <span>{pluginProviderName}</span> : null}
           {quota.plan ? <span>{t('quota.planLabel')} <strong>{quota.plan}</strong></span> : null}
           <span>{t('authFiles.priority.button', { priority: parseAuthFilePriority(file.priority) ?? 0 })}</span>
           {quota.subscriptionActiveUntil ? <span>{t('quota.expiresAt', { time: formatQuotaTimestamp(quota.subscriptionActiveUntil, locale) })}</span> : null}

@@ -1,3 +1,4 @@
+import { normalizeOAuthProvider, type OAuthAccountSummary } from './authFiles';
 import type { PluginListEntry } from './plugins';
 
 const VALID_PROVIDER = /^[a-z0-9-]+$/;
@@ -31,4 +32,19 @@ export function collectPluginOAuthProviders(
     }
   }
   return result;
+}
+
+/** A local plugin card lists each saved credential once, including multi-entry plugins. */
+export function pluginOAuthAccounts(plugin: PluginListEntry, accounts: ReadonlyMap<string, OAuthAccountSummary[]>): OAuthAccountSummary[] {
+  if (!plugin.supportsOAuth) return [];
+  const providers = [...(plugin.oauthProviderEntries ?? []).map(entry => entry.identifier),
+    ...(plugin.oauthProviders ?? []), plugin.oauthProvider, plugin.id];
+  const unique = new Map<string, OAuthAccountSummary>();
+  for (const provider of providers) {
+    if (!provider) continue;
+    for (const account of accounts.get(normalizeOAuthProvider(provider)) ?? []) {
+      unique.set(JSON.stringify([account.provider, account.name]), account);
+    }
+  }
+  return [...unique.values()];
 }

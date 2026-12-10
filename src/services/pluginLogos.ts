@@ -13,14 +13,25 @@ export function safePluginLogoUrl(value: unknown): string {
 
 const norm = (v: string | undefined) => (v ?? '').trim().toLowerCase().replace(/_/g, '-');
 
-export function findPluginLogo(plugins: readonly PluginListEntry[], provider: string, pluginId = ''): string {
+function findProviderPlugin(plugins: readonly PluginListEntry[], provider: string, pluginId = '') {
   const target = norm(provider);
   const owner = norm(pluginId);
-  const plugin = (owner && plugins.find(e => norm(e.id) === owner))
-    || (target && plugins.find(e => norm(e.oauthProvider) === target
+  return (owner ? plugins.find(e => norm(e.id) === owner) : undefined)
+    ?? (target ? plugins.find(e => norm(e.oauthProvider) === target
       || e.oauthProviders?.some(p => norm(p) === target)
       || e.oauthProviderEntries?.some(o => norm(o.identifier) === target)
-      || norm(e.quotaProvider) === target || norm(e.id) === target));
+      || norm(e.quotaProvider) === target || norm(e.id) === target) : undefined);
+}
+
+export function findPluginProviderName(plugins: readonly PluginListEntry[], provider: string, pluginId = ''): string | undefined {
+  const plugin = findProviderPlugin(plugins, provider, pluginId);
+  const target = norm(provider);
+  return plugin?.oauthProviderEntries?.find(entry => norm(entry.identifier) === target)?.name.trim()
+    || plugin?.metadata?.name.trim() || undefined;
+}
+
+export function findPluginLogo(plugins: readonly PluginListEntry[], provider: string, pluginId = ''): string {
+  const plugin = findProviderPlugin(plugins, provider, pluginId);
   return plugin ? safePluginLogoUrl(plugin.logo || plugin.metadata?.logo) : '';
 }
 
