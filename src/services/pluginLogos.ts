@@ -27,6 +27,19 @@ export function findPluginLogo(plugins: readonly PluginListEntry[], provider: st
   return plugin ? safePluginLogoUrl(plugin.logo || plugin.metadata?.logo) : '';
 }
 
+/** Display name of the plugin that owns a credential provider; empty when unknown. */
+export function findPluginName(plugins: readonly PluginListEntry[], provider: string, pluginId = ''): string {
+	const target = normalizeId(provider);
+	const owner = normalizeId(pluginId);
+	const plugin = (owner ? plugins.find(entry => normalizeId(entry.id) === owner) : undefined)
+		?? (target ? plugins.find(entry => normalizeId(entry.oauthProvider) === target
+			|| entry.oauthProviders?.some(p => normalizeId(p) === target)
+			|| entry.oauthProviderEntries?.some(e => normalizeId(e.identifier) === target)
+			|| normalizeId(entry.quotaProvider) === target || normalizeId(entry.id) === target) : undefined);
+	const name = plugin?.metadata?.name ?? '';
+	return typeof name === 'string' ? name.trim() : '';
+}
+
 export type ProviderIcon =
   | { kind: 'builtin'; src: string }
   | { kind: 'plugin'; src: string }

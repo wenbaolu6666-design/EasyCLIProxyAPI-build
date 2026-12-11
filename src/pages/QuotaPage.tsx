@@ -1,7 +1,7 @@
 import { requestRateColor } from '../services/authFileRequests';
 import { copyTextToClipboard } from '../services/clipboard';
 import { PluginLogo, usePluginList } from '../components/ProviderLogo';
-import { findPluginLogo } from '../services/pluginLogos';
+import { findPluginLogo, findPluginName } from '../services/pluginLogos';
 import { credentialQuotaPlugin } from '../services/pluginCredentialQuota';
 import { Notice } from '../components/Notice';
 import { EmptyState } from '../components/EmptyState';
@@ -305,8 +305,12 @@ export function QuotaPage() {
       .sort((left, right) => (order.get(left.provider) ?? providerOrder.length) - (order.get(right.provider) ?? providerOrder.length));
   }, [files, quotas]);
   const providerPills = useMemo(
-    () => buildProviderPills(files, (file) => quotaPillKey(file, quotaProviderForFile(file))),
-    [files],
+		() => buildProviderPills(
+			files,
+			(file) => quotaPillKey(file, quotaProviderForFile(file)),
+			(key, file) => findPluginName(plugins, key, credentialQuotaPlugin(file)),
+		),
+		[files, plugins],
   );
   const providerPillItems = useMemo(() => providerPills.map((pill) => ({
     key: pill.key,
@@ -504,9 +508,9 @@ export function QuotaPage() {
         const targetProviderId = String(targetFile.provider ?? targetFile.type ?? '').toLowerCase();
         const targetQuota = quotas[detailKey] ?? idleQuota();
         const targetRawName = readString(targetFile, 'name');
-        const providerLabel = targetProvider && targetProvider !== 'plugin'
-          ? providerMeta[targetProvider].label
-          : targetProviderId || t('quota.pluginCategory');
+			const providerLabel = targetProvider && targetProvider !== 'plugin'
+				? providerMeta[targetProvider].label
+				: findPluginName(plugins, targetProviderId, credentialQuotaPlugin(targetFile)) || targetProviderId || t('quota.pluginCategory');
         const iconNode = targetProvider && targetProvider !== 'plugin'
           ? <img src={providerMeta[targetProvider].icon} alt="" data-monochrome={targetProvider === 'xai' || targetProvider === 'kimi' || targetProvider === 'copilot' ? 'true' : undefined} className={targetProvider === 'devin' ? 'provider-logo devin-logo' : 'provider-logo'} />
           : targetProviderId === 'gemini' ? <img src={geminiIcon} alt="" className="provider-logo" />
