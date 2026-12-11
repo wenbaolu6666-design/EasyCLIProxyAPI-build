@@ -22,6 +22,42 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function parseStringArray(value: PluginDraftValue): string[] {
+  if (typeof value !== "string" || !value.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function PluginConfigMultiSelect({ id, options, selected, onChange, invalid, emptyLabel }: {
+  id: string;
+  options: string[];
+  selected: string[];
+  onChange: (value: string[]) => void;
+  invalid: boolean;
+  emptyLabel: string;
+}) {
+  const toggle = (option: string) => {
+    onChange(selected.includes(option) ? selected.filter(item => item !== option) : [...selected, option]);
+  };
+  return (
+    <details className={plugin-config-multiselect} id={id}>
+      <summary aria-invalid={invalid}>{selected.length ? selected.join(", ") : emptyLabel}</summary>
+      <div className="plugin-config-multiselect-menu">
+        {options.map(option => (
+          <label key={option}>
+            <input type="checkbox" checked={selected.includes(option)} onChange={() => toggle(option)} />
+            <span>{option}</span>
+          </label>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 export function PluginConfigDialog({ plugin, onClose, onSaved }: {
   plugin: PluginListEntry;
   onClose: () => void;
@@ -138,7 +174,7 @@ export function PluginConfigDialog({ plugin, onClose, onSaved }: {
     };
     return <div className="plugin-config-field" key={field.name}>
       <label htmlFor={fieldId}><span>{field.name}</span><code>{type}</code></label>
-      {type === 'boolean' ? <Select {...inputProps} value={draft.touchedFields[field.name] !== true && typeof original[field.name] !== 'boolean' ? '' : value === true ? 'true' : 'false'} onChange={event => changeField(field.name, event.currentTarget.value === 'true')}>
+      {type === 'array' && field.enumValues.length > 0 ? <PluginConfigMultiSelect id={fieldId} options={Array.from(new Set([...field.enumValues, ...parseStringArray(value)]))} selected={parseStringArray(value)} onChange={items => changeField(field.name, JSON.stringify(items, null, 2))} invalid={Boolean(fieldError)} emptyLabel={pt('inherit')} /> : type === 'boolean' ? <Select {...inputProps} value={draft.touchedFields[field.name] !== true && typeof original[field.name] !== 'boolean' ? '' : value === true ? 'true' : 'false'} onChange={event => changeField(field.name, event.currentTarget.value === 'true')}>
         <option value="" disabled>{pt('inherit')}</option>
         <option value="true">{t('common.enable')}</option><option value="false">{t('common.disable')}</option>
       </Select> : type === 'enum' ? <Select {...inputProps} value={typeof value === 'string' ? value : ''} onChange={event => changeField(field.name, event.currentTarget.value)}>
