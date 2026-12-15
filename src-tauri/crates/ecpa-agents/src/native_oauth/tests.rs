@@ -80,6 +80,47 @@ fn assert_cpa_mode(home: &TestHome, oauth: bool) {
 }
 
 #[test]
+fn api_and_oauth_share_identity_and_track_port_without_rewriting_history() {
+    let home = TestHome::with(None, Some(OAUTH));
+    home.write("sessions/rollout-old.jsonl", "unchanged");
+    home.apply(false).unwrap();
+    assert_cpa_mode(&home, false);
+    assert!(!home.proxy_on());
+    assert_eq!(home.config()["openai_base_url"].as_str(), Some("http://127.0.0.1:8317/v1"));
+    let mut legacy = read_codex_doc(&home.0).unwrap();
+    legacy["model_provider"] = toml_edit::value("openai");
+    home.write("config.toml", &legacy.to_string());
+    assert!(!home.inspected().0);
+    home.apply(false).unwrap();
+    assert_cpa_mode(&home, false);
+    legacy["model_provider"] = toml_edit::value("cpa-gui");
+    legacy.remove("openai_base_url");
+    home.write("config.toml", &legacy.to_string());
+    assert!(!home.inspected().0);
+    home.apply(false).unwrap();
+    assert_cpa_mode(&home, false);
+    assert!(home.proxy(true).is_err());
+    switch_codex_remote_compaction(&home.0, false).unwrap();
+    home.apply_with(9321, "new-key", "m", r#"{"models":[{"slug":"m"}]}"#, false).unwrap();
+    let active = home.config();
+    assert_eq!(active["openai_base_url"].as_str(), Some("http://127.0.0.1:9321/v1"));
+    assert_eq!(active["openai_base_url"], active["model_providers"]["cpa-gui"]["base_url"]);
+    assert!(home.has_api_key("new-key"));
+    home.native(true).unwrap();
+    assert_missing(&home.config(), &["openai_base_url"]);
+    home.native(false).unwrap();
+    assert_eq!(home.config(), active);
+    home.apply(true).unwrap();
+    assert_missing(&home.config(), &["openai_base_url"]);
+    assert_cpa_mode(&home, true);
+    home.apply(false).unwrap();
+    assert_cpa_mode(&home, false);
+    home.close().unwrap();
+    assert_missing(&home.config(), &["openai_base_url"]);
+    assert_eq!(home.read("sessions/rollout-old.jsonl"), "unchanged");
+}
+
+#[test]
 fn openai_proxy_switch_close_and_official_round_trip() {
     let home = TestHome::with(Some("openai_base_url = \"https://original.example/v1\"\n[model_providers.openai]\nbase_url = \"https://example.com/v1\"\n"), Some(OAUTH));
     home.apply(true).unwrap();
@@ -294,13 +335,17 @@ fn codex_cpa_switch_oauth_validation_and_provider_contract() {
     for first in [true, false] {
         let home = TestHome::with(Some("openai_base_url = \"https://previous.example/v1\"\n"), Some(OAUTH));
         home.apply(first).unwrap();
-        home.proxy(true).unwrap();
-        assert!(home.proxy_on());
+        if first { home.proxy(true).unwrap(); }
+        assert_eq!(home.proxy_on(), first);
         home.apply(!first).unwrap();
         assert_cpa_mode(&home, !first);
-        assert!(!home.proxy_on() && home.config()["openai_base_url"].as_str() == Some("https://previous.example/v1"));
+        assert!(!home.proxy_on());
+        let expected = if first { "http://127.0.0.1:8317/v1" } else { "https://previous.example/v1" };
+        assert_eq!(home.config()["openai_base_url"].as_str(), Some(expected));
         home.apply(first).unwrap();
         assert_cpa_mode(&home, first);
+        home.close().unwrap();
+        assert_eq!(home.config()["openai_base_url"].as_str(), Some("https://previous.example/v1"));
     }
 
     let sh = TestHome::with(None, Some(OAUTH));
@@ -388,7 +433,9 @@ fn codex_apply_close_restores_login_providers_edits_and_respects_logout() {
     home.apply(false).unwrap();
     assert_eq!((home.config()["model_provider"].as_str(), home.config()["forced_login_method"].as_str()), (Some("cpa-gui"), Some("api")));
     assert!(home.has_api_key("test-api-key") && validate_codex_oauth_login(&home.0).is_ok());
-    home.write("config.toml", &format!("openai_base_url = \"https://example.test/edited\"\n{}", home.read("config.toml").replace("on-request", "never")));
+    let mut edited = read_codex_doc(&home.0).unwrap();
+    edited["openai_base_url"] = toml_edit::value("https://example.test/edited");
+    home.write("config.toml", &edited.to_string().replace("on-request", "never"));
     let mut api = home.auth_json();
     api["custom"] = json!("edited");
     home.write("auth.json", &api.to_string());
@@ -414,7 +461,7 @@ fn codex_apply_close_restores_login_providers_edits_and_respects_logout() {
         Some(&build_codex_api_auth("test-api-key").unwrap()),
     );
     no_rec.close().unwrap();
-    assert_missing(&no_rec.config(), &["model_provider", "model_catalog_json"]);
+    assert_missing(&no_rec.config(), &["model_provider", "model_catalog_json", "openai_base_url"]);
     assert_eq!((no_rec.config()["approval_policy"].as_str(), no_rec.config()["model_providers"][MANAGED_AGENT_PROVIDER_ID]["base_url"].as_str(), no_rec.exists("auth.json")),
         (Some("never"), Some("http://127.0.0.1:8317/v1"), false));
 
@@ -478,8 +525,8 @@ fn codex_rejects_malformed_and_failed_updates_without_partial_writes() {
 
 #[test]
 fn remote_compaction_defaults_off_preserves_settings_and_survives_apply() {
-    let home = TestHome::new();
-    home.apply(false).unwrap();
+    let home = TestHome::with(None, Some(OAUTH));
+    home.apply(true).unwrap();
     assert!(!codex_remote_compaction_enabled(&home.0).unwrap());
     let (before, auth) = (home.config(), home.read("auth.json"));
     switch_codex_remote_compaction(&home.0, true).unwrap();
@@ -487,7 +534,7 @@ fn remote_compaction_defaults_off_preserves_settings_and_survives_apply() {
     let mut expected = before.clone();
     expected["model_providers"]["cpa-gui"]["name"] = toml::Value::String("OpenAI".into());
     assert_eq!((home.config(), home.read("auth.json")), (expected, auth));
-    home.apply(false).unwrap();
+    home.apply(true).unwrap();
     assert!(codex_remote_compaction_enabled(&home.0).unwrap());
     home.proxy(true).unwrap();
     assert!(home.proxy_on() && home.inspected().0 && switch_codex_remote_compaction(&home.0, false).is_err());

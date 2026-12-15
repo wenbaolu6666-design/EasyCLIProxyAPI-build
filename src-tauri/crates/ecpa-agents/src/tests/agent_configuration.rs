@@ -488,6 +488,7 @@ fn codex_config_oauth_catalog_and_transactions() {
     assert!(rendered.contains("# keep this comment"));
     assert_eq!(val["approval_policy"].as_str(), Some("on-request"));
     assert_eq!(val["model_provider"].as_str(), Some(MANAGED_AGENT_PROVIDER_ID));
+    assert_eq!(val["openai_base_url"].as_str(), Some(BASE_V1));
     assert_eq!(val["model"].as_str(), Some("gpt-test"));
     assert_eq!(val["model_catalog_json"].as_str(), Some(CODEX_MODEL_CATALOG_FILE));
     assert_eq!(val["model_providers"][MANAGED_AGENT_PROVIDER_ID]["base_url"].as_str(), Some(BASE_V1));

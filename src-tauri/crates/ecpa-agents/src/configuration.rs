@@ -1832,6 +1832,10 @@ pub(crate) fn build_codex_agent_config_with_oauth(
     for (k, v) in [("model_provider", MANAGED_AGENT_PROVIDER_ID), ("model", model), ("model_catalog_json", CODEX_MODEL_CATALOG_FILE)] {
         set_codex_table_item(doc.as_table_mut(), k, toml_val(v));
     }
+    // Older openai threads still read auth.json and need the same CPA endpoint.
+    if !oauth_configuration {
+        set_codex_table_item(doc.as_table_mut(), "openai_base_url", toml_val(base_url));
+    }
     let providers = ensure_toml_child_table(doc.as_table_mut(), "model_providers");
     let provider = ensure_toml_child_table(providers, MANAGED_AGENT_PROVIDER_ID);
     let name = if provider.get("name").and_then(TomlItem::as_str) == Some("OpenAI") { "OpenAI" } else { "EasyCLIProxyAPI" };

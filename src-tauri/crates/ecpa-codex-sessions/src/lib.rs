@@ -104,8 +104,13 @@ camel_dto! {
         phase: String, percent: u8, processed: usize, total: usize,
     }
     #[derive(Serialize)]
+    pub(crate) struct CodexHistoryStatus {
+        target_provider: String,
+    }
+    #[derive(Serialize)]
     pub(crate) struct CodexSessionRepairResult {
         target_provider: String, changed_rollout_files: usize, sqlite_rows_updated: usize,
+        checked_files: usize, unresolved_files: Vec<String>, mismatched_rows: Option<usize>,
         skipped_locked_files: Vec<String>, backup_path: Option<String>,
         encrypted_content_warning: Option<String>, warnings: Vec<String>,
     }
@@ -224,6 +229,14 @@ pub(crate) async fn delete_codex_sessions(app: ecpa_runtime::runtime::AppHandle,
 }
 
 #[ecpa_macros::ecpa_command]
+pub(crate) async fn get_codex_history_status(app: ecpa_runtime::runtime::AppHandle) -> Result<CodexHistoryStatus, String> {
+    run_codex_task(&app, "Failed to check Codex history", move |home| {
+        let target_provider = resolve_current_codex_provider(&home)?;
+        Ok(CodexHistoryStatus { target_provider })
+    }).await
+}
+
+#[ecpa_macros::ecpa_command]
 pub(crate) async fn repair_codex_session_metadata(app: ecpa_runtime::runtime::AppHandle, expected_provider: Option<String>) -> Result<CodexSessionRepairResult, String> {
     let progress_app = app.clone();
     run_codex_task(&app, "Failed to restore Codex historical session task", move |home| {
@@ -232,7 +245,12 @@ pub(crate) async fn repair_codex_session_metadata(app: ecpa_runtime::runtime::Ap
         if expected_provider.as_deref().is_some_and(|e| e != target_provider) {
             return Err("Codex provider changed before session synchronization. Refresh and try again".to_string());
         }
-        repair_codex_session_metadata_from_home(&home, &target_provider, |p| { let _ = progress_app.emit(REPAIR_PROGRESS_EVENT, p); })
+        let progress = |p| { let _ = progress_app.emit(REPAIR_PROGRESS_EVENT, p); };
+        if expected_provider.is_some() {
+            repair::sync_history_from_home(&home, &target_provider, true, progress)
+        } else {
+            repair_codex_session_metadata_from_home(&home, &target_provider, progress)
+        }
     }).await
 }
 
@@ -910,15 +928,36 @@ fn write_json_atomically(path: &Path, value: &Value) -> Result<(), String> {
     ecpa_runtime::write_bytes_atomically(path, &bytes)
 }
 
-fn par_map<T: Sync, R: Send>(items: &[T], min_par: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let workers = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
-    if items.len() < min_par || workers <= 1 { return items.iter().map(f).collect(); }
-    let chunk_size = items.len().div_ceil(workers);
-    std::thread::scope(|s| {
-        let handles: Vec<_> = items.chunks(chunk_size).map(|c| { let f = &f; s.spawn(move || c.iter().map(f).collect::<Vec<_>>()) }).collect();
-        let mut out = Vec::with_capacity(items.len());
-        for h in handles { out.extend(h.join().expect("rollout worker thread panicked")); }
-        out
+// Report completion on the caller thread, but keep results in input order for backup/rollback.
+fn par_map<T: Sync, R: Send>(
+    items: &[T], max_workers: usize, f: impl Fn(&T) -> R + Sync, mut progress: impl FnMut(usize),
+) -> Vec<R> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(max_workers);
+    if items.len() < 4 || workers <= 1 {
+        return items.iter().enumerate().map(|(i, item)| {
+            let result = f(item);
+            progress(i + 1);
+            result
+        }).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..workers {
+            let (tx, next, f) = (tx.clone(), &next, &f);
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, AtomicOrdering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                if tx.send((i, f(item))).is_err() { break; }
+            });
+        }
+        drop(tx);
+        let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+        for (done, (i, result)) in rx.into_iter().enumerate() {
+            results[i] = Some(result);
+            progress(done + 1);
+        }
+        results.into_iter().map(|r| r.expect("missing rollout worker result")).collect()
     })
 }
 
@@ -1009,7 +1048,7 @@ fn scan_live_ids_in_rollout(path: &Path) -> Result<Vec<String>, String> {
 fn collect_live_thread_ids(codex_home: &Path) -> Result<HashSet<String>, String> {
     let mut ids = HashSet::new();
     let rollouts = collect_rollout_files(codex_home)?;
-    for batch in par_map(&rollouts, 8, |p| scan_live_ids_in_rollout(p)) { ids.extend(batch?); }
+    for batch in par_map(&rollouts, 8, |p| scan_live_ids_in_rollout(p), |_| {}) { ids.extend(batch?); }
     let (database_paths, db_warnings) = discover_database_paths(codex_home, true);
     if !db_warnings.is_empty() {
         return Err(format!("Unable to fully verify all Codex databases; invalid session record check aborted: {}", db_warnings.join("；")));

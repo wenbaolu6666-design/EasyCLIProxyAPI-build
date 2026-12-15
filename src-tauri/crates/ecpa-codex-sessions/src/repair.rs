@@ -1,5 +1,5 @@
 use crate::rollout::{
-    encode_rollout_bytes, rollout_file_ids_from_file_name, stream_rollout_lines,
+    open_rollout_reader, rollout_file_ids_from_file_name, stream_reader_lines, stream_rollout_lines,
     try_acquire_existing_writer_locks, RolloutFileIdentity,
 };
 use crate::{
@@ -17,6 +17,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use tempfile::NamedTempFile;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use toml_edit::DocumentMut;
@@ -58,7 +60,15 @@ struct RolloutOffsetRewrite {
     physical_thread_id: String,
     old_decoded_len: i64,
     new_decoded_len: i64,
-    old_to_new_offset: HashMap<i64, i64>,
+    // Input is already ordered. Keep exact boundaries without a hash table per file.
+    boundaries: Vec<(i64, i64)>,
+}
+
+impl RolloutOffsetRewrite {
+    fn map_offset(&self, offset: i64) -> Option<i64> {
+        let i = self.boundaries.binary_search_by_key(&offset, |&(old, _)| old).ok()?;
+        Some(self.boundaries[i].1)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +267,78 @@ pub(crate) fn normalize_workspace_path(value: &str) -> Option<String> {
         trim_safe_windows_trailing_separators(&mut normalized);
     }
     Some(normalized)
+}
+
+// New desktop versions retain a stale JSON snapshot after migrating to SQLite.
+// Read the shared project keys together, never merge different owners' preferences.
+fn read_sqlite_project_state(conn: &Connection) -> Result<Map<String, Value>, String> {
+    let mut stmt = conn.prepare(
+        "SELECT key, value FROM settings WHERE scope = 'global' AND (key IN (
+            'app-server-project-id-by-legacy-project-id-by-host', 'thread-project-assignments',
+            'projectless-thread-ids', 'thread-projectless-output-directories',
+            'project-order', 'local-projects', 'remote-projects', 'pinned-project-ids'
+        ) OR key LIKE 'electron-owner-value:projectless-thread-ids:%')",
+    ).map_err(|e| format!("Cannot query Codex project settings: {e}"))?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|e| format!("Cannot read Codex project settings: {e}"))?;
+    let mut state = Map::new();
+    for row in rows {
+        let (key, raw) = row.map_err(|e| format!("Cannot read Codex project setting: {e}"))?;
+        let value = serde_json::from_str(&raw).map_err(|e| format!("Invalid Codex project setting {key}: {e}"))?;
+        state.insert(key, value);
+    }
+    Ok(state)
+}
+
+const API_SIDEBAR_SCOPE: &str = "electron-owner-atoms:signed-out";
+const SIDEBAR_ORDER: &str = "unified-sidebar-project-order-v1";
+
+// Only project references already shared by this home belong in the API sidebar.
+// Never copy account-specific thread lists, remote permissions or connection settings.
+fn sync_api_sidebar(conn: &Connection, state: &Map<String, Value>, dry_run: bool) -> Result<usize, String> {
+    let Some(shared) = state.get("project-order").and_then(Value::as_array) else { return Ok(0) };
+    let local = state.get("local-projects").and_then(Value::as_object);
+    let remote: HashSet<_> = state.get("remote-projects").and_then(Value::as_array)
+        .into_iter().flatten().filter_map(|r| r.get("id")?.as_str()).collect();
+    let pinned: HashSet<_> = state.get("pinned-project-ids").and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_str).collect();
+    let raw: Option<String> = conn.query_row(
+        "SELECT value FROM settings WHERE scope=?1 AND key=?2",
+        [API_SIDEBAR_SCOPE, SIDEBAR_ORDER], |row| row.get(0),
+    ).optional().map_err(|e| format!("Cannot read API sidebar order: {e}"))?;
+    let mut order: Vec<String> = serde_json::from_str(raw.as_deref().unwrap_or("[]"))
+        .map_err(|e| format!("Invalid API sidebar order: {e}"))?;
+    // Insert before the next shared neighbour without reordering existing entries.
+    let mut before = order.len();
+    let mut missing = Vec::new();
+    for id in shared.iter().rev().filter_map(Value::as_str) {
+        if id.is_empty() || pinned.contains(id)
+            || !(local.is_some_and(|m| m.contains_key(id)) || remote.contains(id)) {
+            continue;
+        }
+        let entry = format!("codex:project:{id}");
+        if let Some(index) = order.iter().position(|item| item == &entry) {
+            before = index;
+        } else {
+            order.insert(before, entry);
+            missing.push(id);
+        }
+    }
+    if missing.is_empty() || dry_run { return Ok(usize::from(!missing.is_empty())); }
+    let mut changed = conn.execute(
+        "INSERT INTO settings(scope,key,value) VALUES (?1,?2,?3)
+         ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value",
+        (API_SIDEBAR_SCOPE, SIDEBAR_ORDER, json!(order).to_string()),
+    ).map_err(|e| format!("Cannot update API sidebar order: {e}"))?;
+    let assigned: HashSet<_> = state.get("thread-project-assignments").and_then(Value::as_object)
+        .into_iter().flat_map(|m| m.values()).filter_map(|a| a.get("projectId")?.as_str()).collect();
+    for id in missing.into_iter().filter(|id| assigned.contains(id)) {
+        changed += conn.execute(
+            "INSERT INTO settings(scope,key,value) VALUES (?1,?2,'true') ON CONFLICT(scope,key) DO NOTHING",
+            (API_SIDEBAR_SCOPE, format!("sidebar-project-expanded-v1-codex:{id}")),
+        ).map_err(|e| format!("Cannot initialize API project expansion: {e}"))?;
+    }
+    Ok(changed)
 }
 
 fn read_global_state_tolerant(codex_home: &Path) -> (Option<Map<String, Value>>, Vec<String>) {
@@ -520,7 +602,7 @@ fn scan_rollout_provider(path: &Path, target_provider: &str) -> Result<RolloutSc
             return Ok(());
         }
         let (body, _) = split_line_ending(text);
-        if let Ok(record) = serde_json::from_str::<Value>(body) {
+        if let Ok(record) = serde_json::from_str::<Value>(body.trim_start_matches('\u{feff}')) {
             let rec_type = record.get("type").and_then(Value::as_str).unwrap_or_default();
             if let Some(p) = record.get("payload").and_then(Value::as_object) {
                 let mut check_provider = |map: &Map<String, Value>, key: &str, allow_missing: bool| {
@@ -528,7 +610,7 @@ fn scan_rollout_provider(path: &Path, target_provider: &str) -> Result<RolloutSc
                     if let Some(pr) = cur {
                         providers.push(pr.to_string());
                     }
-                    if (allow_missing || cur.is_some()) && cur != Some(target_provider) {
+                    if (allow_missing || map.contains_key(key)) && cur != Some(target_provider) {
                         changed = true;
                     }
                 };
@@ -574,7 +656,11 @@ fn scan_rollout_provider(path: &Path, target_provider: &str) -> Result<RolloutSc
                     }
                     _ => {}
                 }
+            } else if rec_type == "session_meta" {
+                return Err(format!("Invalid session metadata in {}", path.display()));
             }
+        } else {
+            return Err(format!("Unreadable session metadata in {}", path.display()));
         }
         Ok(())
     })?;
@@ -614,10 +700,24 @@ fn scan_rollout_provider(path: &Path, target_provider: &str) -> Result<RolloutSc
     }))
 }
 
+fn rollout_tempfile(path: &Path) -> io::Result<NamedTempFile> {
+    NamedTempFile::new_in(path.parent().ok_or_else(|| io::Error::other("Missing rollout directory"))?)
+}
+
+fn restore_rollout_backup(repair: &RolloutRepair, backup: &Path) -> io::Result<()> {
+    let mut temp = rollout_tempfile(&repair.path)?;
+    io::copy(&mut File::open(backup)?, &mut temp)?;
+    temp.as_file().sync_all()?;
+    ecpa_runtime::replace_file_atomically(&temp.into_temp_path(), &repair.path)?;
+    restore_modified_time(&repair.path, repair.original_mtime);
+    Ok(())
+}
+
 fn rewrite_rollout_provider(
     codex_home: &Path,
     repair: &RolloutRepair,
     target_provider: &str,
+    has_history_db: bool,
 ) -> Result<RolloutWriteOutcome, String> {
     if let Some(expected) = repair.identity {
         match expected.matches_path(&repair.path) {
@@ -647,21 +747,32 @@ fn rewrite_rollout_provider(
     };
 
     let err_ctx = format!("Failed to read rollout {}", repair.path.display());
-    let mut next_plain = Vec::with_capacity((repair.decoded_len as usize).saturating_add(256));
+    let write_error = |e: io::Error| format!("Failed to write rollout {}: {e}", repair.path.display());
+    let (reader, compressed) = open_rollout_reader(&repair.path).map_err(|e| format!("{err_ctx}: {e}"))?;
+    let mut temp = rollout_tempfile(&repair.path).map_err(write_error)?;
+    let mut output = BufWriter::with_capacity(256 * 1024, temp.as_file_mut());
+    let mut encoder = None;
+    let writer: &mut dyn Write = if compressed {
+        encoder.insert(zstd::stream::Encoder::new(&mut output, 3).map_err(write_error)?)
+    } else {
+        &mut output
+    };
+    let track_offsets = has_history_db && repair.physical_thread_id.is_some();
     let mut old_offset = 0i64;
     let mut new_offset = 0i64;
-    let mut old_to_new_offset = HashMap::new();
+    let mut boundaries = Vec::new();
     let mut mutated_any = false;
 
-    let (is_compressed, _) = stream_rollout_lines(&repair.path, &err_ctx, |buf| {
+    stream_reader_lines(reader, &err_ctx, |buf| {
         let text = std::str::from_utf8(buf)
             .map_err(|e| format!("Rollout is not UTF-8 {}: {e}", repair.path.display()))?;
-        old_to_new_offset.insert(old_offset, new_offset);
+        if track_offsets { boundaries.push((old_offset, new_offset)); }
 
         let mut rewritten = None;
         if bytes_contains(buf, b"session_meta") || bytes_contains(buf, b"thread_settings_applied") {
             let (body, ending) = split_line_ending(text);
-            if let Ok(mut record) = serde_json::from_str::<Value>(body) {
+            let json_body = body.trim_start_matches('\u{feff}');
+            if let Ok(mut record) = serde_json::from_str::<Value>(json_body) {
                 let rec_type = record
                     .get("type")
                     .and_then(Value::as_str)
@@ -674,7 +785,7 @@ fn rewrite_rollout_provider(
                                      label: &'static str,
                                      allow_missing: bool| {
                         let cur = map.get(key).and_then(Value::as_str);
-                        if (allow_missing || cur.is_some()) && cur != Some(target_provider) {
+                        if (allow_missing || map.contains_key(key)) && cur != Some(target_provider) {
                             map.insert(key.to_string(), json!(target_provider));
                             mutate_label = Some(label);
                         }
@@ -697,18 +808,19 @@ fn rewrite_rollout_provider(
                 if let Some(label) = mutate_label {
                     let serialized = serde_json::to_string(&record)
                         .map_err(|e| format!("Failed to serialize {label}: {e}"))?;
-                    rewritten = Some((serialized, ending.to_string()));
+                    let prefix = &body[..body.len() - json_body.len()];
+                    rewritten = Some((format!("{prefix}{serialized}"), ending.to_string()));
                     mutated_any = true;
                 }
             }
         }
 
         let written_len = if let Some((out, ending)) = rewritten {
-            next_plain.extend_from_slice(out.as_bytes());
-            next_plain.extend_from_slice(ending.as_bytes());
+            writer.write_all(out.as_bytes()).map_err(write_error)?;
+            writer.write_all(ending.as_bytes()).map_err(write_error)?;
             out.len() + ending.len()
         } else {
-            next_plain.extend_from_slice(buf);
+            writer.write_all(buf).map_err(write_error)?;
             buf.len()
         };
 
@@ -716,13 +828,24 @@ fn rewrite_rollout_provider(
         new_offset += written_len as i64;
         Ok(())
     })?;
-    old_to_new_offset.insert(old_offset, new_offset);
+    if track_offsets { boundaries.push((old_offset, new_offset)); }
 
     if !mutated_any {
         return Ok(RolloutWriteOutcome::SkippedLocked);
     }
 
-    let encoded = encode_rollout_bytes(&next_plain, is_compressed, &err_ctx)?;
+    if let Some(encoder) = encoder { encoder.finish().map_err(write_error)?; }
+    output.flush().map_err(write_error)?;
+    drop(output);
+    temp.as_file().sync_all().map_err(write_error)?;
+
+    // Read back the finalized stream before publishing it or updating any SQLite index.
+    match scan_rollout_provider(temp.path(), target_provider)? {
+        RolloutScanOutcome::Matched(check) if !check.changed
+            && check.decoded_len == new_offset as u64
+            && check.providers.iter().all(|p| p == target_provider) => {}
+        _ => return Err(format!("Provider verification failed for {}", repair.path.display())),
+    }
 
     // Re-check file identity right before atomic replace so concurrent appends are never lost.
     if let Some(expected) = repair.identity {
@@ -739,17 +862,18 @@ fn rewrite_rollout_provider(
         }
     }
 
-    ecpa_runtime::write_bytes_atomically(&repair.path, &encoded)?;
+    ecpa_runtime::replace_file_atomically(&temp.into_temp_path(), &repair.path).map_err(write_error)?;
     restore_modified_time(&repair.path, repair.original_mtime);
 
     let offset_rewrite = repair
         .physical_thread_id
         .as_ref()
+        .filter(|_| track_offsets)
         .map(|physical_thread_id| RolloutOffsetRewrite {
             physical_thread_id: physical_thread_id.clone(),
             old_decoded_len: old_offset,
             new_decoded_len: new_offset,
-            old_to_new_offset,
+            boundaries,
         });
     Ok(RolloutWriteOutcome::Written(offset_rewrite))
 }
@@ -874,8 +998,37 @@ fn collect_non_root_and_attached_thread_ids(
     (ids, attached_ids, warnings)
 }
 
+// Legacy sidebar IDs are not app-server project IDs. Only trust explicit
+// assignments with a migration entry for this home, never a cwd match.
+fn local_project_assignments(
+    home: &Path,
+    state: Option<&Map<String, Value>>,
+    projectless: &HashSet<String>,
+) -> HashMap<String, String> {
+    let Some(state) = state else { return HashMap::new() };
+    let home = normalize_workspace_path(&home.to_string_lossy());
+    let mappings = state.get("app-server-project-id-by-legacy-project-id-by-host")
+        .and_then(Value::as_object)
+        .and_then(|hosts| hosts.iter().find_map(|(host, ids)| {
+            let path = normalize_workspace_path(host.strip_prefix("local:")?)?;
+            let home = home.as_deref()?;
+            (path == home || (cfg!(windows) && path.eq_ignore_ascii_case(home)))
+                .then(|| ids.as_object()).flatten()
+        }));
+    let Some(mappings) = mappings else { return HashMap::new() };
+    state.get("thread-project-assignments").and_then(Value::as_object)
+        .into_iter().flatten().filter_map(|(id, assignment)| {
+            if projectless.contains(id) || assignment.get("projectKind")?.as_str()? != "local" {
+                return None;
+            }
+            let project = mappings.get(assignment.get("projectId")?.as_str()?)?.as_str()?;
+            (!project.is_empty()).then(|| (id.clone(), project.to_string()))
+        }).collect()
+}
+
 fn collect_catalog_thread_records(
     paths: &[PathBuf],
+    assignments: &HashMap<String, String>,
     non_root_ids: &mut HashSet<String>,
     attached_ids: &HashSet<String>,
 ) -> HashMap<String, CatalogThreadRecord> {
@@ -907,6 +1060,13 @@ fn collect_catalog_thread_records(
         let git_branch = sqlite_text_expr(&cols, "git_branch", "NULL");
         let thread_source = sqlite_text_expr(&cols, "thread_source", "NULL");
         let project_id = sqlite_text_expr(&cols, "project_id", "NULL");
+        let projects = if cols.contains("project_id") && !assignments.is_empty() {
+            conn.prepare("SELECT id FROM projects").and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()
+            }).unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let archived = if cols.contains("archived") {
             "COALESCE(archived, 0)"
         } else {
@@ -964,6 +1124,9 @@ fn collect_catalog_thread_records(
                 non_root_ids.insert(record.id.clone());
                 continue;
             }
+            if record.backfill_eligible && record.project_id.as_deref().unwrap_or_default().is_empty() {
+                record.project_id = assignments.get(&record.id).filter(|id| projects.contains(*id)).cloned();
+            }
             match records.entry(record.id.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let cur = entry.get_mut();
@@ -1014,6 +1177,43 @@ fn local_catalog_host_ids(conn: &Connection) -> Result<Vec<String>, String> {
         }
     }
     Ok(hosts)
+}
+
+// Read-only index verification after an explicitly requested sync.
+pub(crate) fn provider_mismatch_count(
+    home: &Path, provider: &str, subagents: &HashSet<String>,
+) -> Result<usize, String> {
+    let (paths, mut warnings) = discover_database_paths(home, false);
+    let (excluded, _, errors) = collect_non_root_and_attached_thread_ids(&paths, subagents);
+    warnings.extend(errors);
+    if !warnings.is_empty() { return Err(warnings.join("\n")); }
+    let mut count = 0;
+    for path in paths {
+        let db = open_db(&path, false)?;
+        for (table, key) in [("threads", "id"), ("local_thread_catalog", "thread_id")] {
+            let cols = table_columns(&db, table)?;
+            if !cols.contains("model_provider") { continue; }
+            let id = sqlite_text_expr(&cols, key, "''");
+            let mut sql = format!("SELECT {id} FROM {table} WHERE COALESCE(model_provider, '') <> ?1");
+            let hosts = if table == "local_thread_catalog" {
+                if !cols.contains("host_id") { continue; }
+                sql.push_str(" AND host_id = ?2");
+                local_catalog_host_ids(&db)?.into_iter().map(Some).collect()
+            } else {
+                vec![None]
+            };
+            let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+            for host in hosts {
+                let params = std::iter::once(provider).chain(host.as_deref());
+                let mut rows = stmt.query(params_from_iter(params)).map_err(|e| e.to_string())?;
+                while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                    let id: String = row.get(0).map_err(|e| e.to_string())?;
+                    if !excluded.contains(&id) { count += 1; }
+                }
+            }
+        }
+    }
+    Ok(count)
 }
 
 fn repair_sql(dry_run: bool, table: &str, set: &str, cond: &str) -> String {
@@ -1254,6 +1454,17 @@ fn run_sqlite_repairs_on(
         }
     }
 
+    if cols.contains("id") && cols.contains("project_id") && table_columns(conn, "projects")?.contains("id") {
+        let sql = repair_sql(dry_run, "threads", "project_id = ?1",
+            "id = ?2 AND COALESCE(project_id, '') = '' AND EXISTS (SELECT 1 FROM projects WHERE id = ?1)");
+        let mut stmt = conn.prepare(&sql).map_err(|e| format!("Failed to prepare thread project repair: {e}"))?;
+        for record in catalog_records.values().filter(|r| r.backfill_eligible) {
+            if let Some(project) = record.project_id.as_deref().filter(|id| !id.is_empty()) {
+                total += stmt_step(&mut stmt, dry_run, (project, &record.id), "restore thread project")?;
+            }
+        }
+    }
+
     // 2. Reconcile `local_thread_catalog` (scoped strictly to local host entries).
     if catalog_cols.contains("model_provider")
         && catalog_cols.contains("host_id")
@@ -1322,6 +1533,17 @@ fn run_sqlite_repairs_on(
                 (target_provider, host_id.as_str()),
                 "update session catalog provider",
             )?;
+
+            if has_thread_id && catalog_cols.contains("project_id") {
+                let sql = repair_sql(dry_run, "local_thread_catalog", "project_id = ?1",
+                    "host_id = ?2 AND thread_id = ?3 AND COALESCE(project_id, '') = ''");
+                let mut stmt = conn.prepare(&sql).map_err(|e| format!("Failed to prepare catalog project repair: {e}"))?;
+                for record in catalog_records.values().filter(|r| r.backfill_eligible) {
+                    if let Some(project) = record.project_id.as_deref().filter(|id| !id.is_empty()) {
+                        catalog_changed += stmt_step(&mut stmt, dry_run, (project, host_id, &record.id), "restore catalog project")?;
+                    }
+                }
+            }
 
             // 2c. Normalize Windows verbatim cwd paths in local catalog.
             if has_cwd && has_thread_id {
@@ -1841,7 +2063,7 @@ fn reconcile_thread_history_projections(
                 // Attempt exact in-place byte-offset remapping when every stored offset lies on a
                 // known line boundary; otherwise safely invalidate derived projection rows so Codex
                 // re-projects cleanly without throwing `durable rollout shrank before projection`.
-                let mapped_cursor = rewrite.old_to_new_offset.get(&current_offset).copied();
+                let mapped_cursor = rewrite.map_offset(current_offset);
                 let mut turn_updates: Option<Vec<(String, Option<i64>, Option<i64>)>> = None;
 
                 if mapped_cursor.is_some() {
@@ -1871,7 +2093,7 @@ fn reconcile_thread_history_projections(
                                 format!("Failed to read turn offset for {physical_id}: {e}")
                             })?;
                             let next_bo = match bo {
-                                Some(v) => match rewrite.old_to_new_offset.get(&v).copied() {
+                                Some(v) => match rewrite.map_offset(v) {
                                     Some(nv) => Some(nv),
                                     None => {
                                         all_mapped = false;
@@ -1881,7 +2103,7 @@ fn reconcile_thread_history_projections(
                                 None => None,
                             };
                             let next_ebo = match ebo {
-                                Some(v) => match rewrite.old_to_new_offset.get(&v).copied() {
+                                Some(v) => match rewrite.map_offset(v) {
                                     Some(nv) => Some(nv),
                                     None => {
                                         all_mapped = false;
@@ -2356,6 +2578,7 @@ pub(crate) fn create_repair_backup(
     invalidate_history_ids: &HashSet<String>,
     label: &str,
     target_provider: &str,
+    progress: impl FnMut(usize),
 ) -> Result<RepairBackupSummary, String> {
     let dir = create_operation_directory(codex_home, "session-repair", label)?;
     let result = (|| -> Result<RepairBackupSummary, String> {
@@ -2433,7 +2656,7 @@ pub(crate) fn create_repair_backup(
                     (idx, r.path.clone(), rollouts_dir.join(&name), name)
                 })
                 .collect();
-            let copy_results = par_map(&jobs, 4, |(idx, src, dst, _)| {
+            let copy_results = par_map(&jobs, REPAIR_WORKERS, |(idx, src, dst, _)| {
                 match fs::copy(src, dst) {
                     Ok(_) => Ok((*idx, dst.clone(), true)),
                     Err(e) if is_locked_io_error(&e) => {
@@ -2442,7 +2665,7 @@ pub(crate) fn create_repair_backup(
                     }
                     Err(e) => Err(format!("Failed to back up rollout {}: {e}", src.display())),
                 }
-            });
+            }, progress);
             for (res, (_, src, _, name)) in copy_results.into_iter().zip(jobs) {
                 let (idx, dst, copied) = res?;
                 if copied {
@@ -2509,6 +2732,21 @@ pub(crate) fn prune_repair_backups(codex_home: &Path) -> Result<(), String> {
     )
 }
 
+const REPAIR_WORKERS: usize = 2;
+
+fn phase_progress<'a>(
+    emit: &'a mut impl FnMut(&str, u8, usize, usize),
+    phase: &'static str, start: u8, span: u8, total: usize,
+) -> impl FnMut(usize) + 'a {
+    let mut last = std::time::Instant::now();
+    move |done| {
+        if done == total || last.elapsed().as_millis() >= 100 {
+            emit(phase, start + (done * span as usize / total.max(1)) as u8, done, total);
+            last = std::time::Instant::now();
+        }
+    }
+}
+
 pub(crate) fn repair_codex_session_metadata_from_home<F>(
     codex_home: &Path,
     target_provider: &str,
@@ -2517,6 +2755,16 @@ pub(crate) fn repair_codex_session_metadata_from_home<F>(
 where
     F: FnMut(CodexSessionRepairProgress),
 {
+    sync_history_from_home(codex_home, target_provider, false, &mut progress)
+}
+
+// Configuration changes require a complete migration. Manual repair can salvage readable files.
+pub(crate) fn sync_history_from_home(
+    codex_home: &Path,
+    target_provider: &str,
+    strict: bool,
+    mut progress: impl FnMut(CodexSessionRepairProgress),
+) -> Result<CodexSessionRepairResult, String> {
     let target_provider = target_provider.trim();
     if target_provider.is_empty() {
         return Err("Current Codex provider cannot be empty".to_string());
@@ -2534,12 +2782,12 @@ where
     emit("scanning", 10, 0, 0);
     let rollout_paths = collect_rollout_files(codex_home)?;
     let total = rollout_paths.len();
-    let scan_results = par_map(&rollout_paths, 8, |p| {
+    let scan_results = par_map(&rollout_paths, REPAIR_WORKERS, |p| {
         scan_rollout_provider(p, target_provider)
-    });
+    }, phase_progress(&mut emit, "scanning", 10, 25, total));
 
     let (mut repairs, mut skipped_locked_files, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
-    for (idx, (path, result)) in rollout_paths.iter().zip(scan_results).enumerate() {
+    for (path, result) in rollout_paths.iter().zip(scan_results) {
         match result {
             Ok(RolloutScanOutcome::Matched(repair)) => repairs.push(repair),
             Ok(RolloutScanOutcome::SkippedNonUtf8(warning)) => warnings.push(warning),
@@ -2549,13 +2797,12 @@ where
             }
             Err(e) => warnings.push(e),
         }
-        if idx % 25 == 0 || idx + 1 == total {
-            emit(
-                "scanning",
-                10 + (((idx + 1) * 25 / total.max(1)) as u8),
-                idx + 1,
-                total,
-            );
+    }
+
+    if strict {
+        if let Some(error) = warnings.first() { return Err(error.clone()); }
+        if let Some(path) = skipped_locked_files.first() {
+            return Err(format!("Quit Codex and retry. Session in use: {path}"));
         }
     }
 
@@ -2583,23 +2830,49 @@ where
         }
     }
 
-    let (global_state_obj, gs_warnings) = read_global_state_tolerant(codex_home);
-    warnings.extend(gs_warnings);
+    let settings_path = codex_home.join(".codex-global-state.sqlite");
+    let mut sidebar_needed = false;
+    let (global_state_obj, global_state_plan) = if settings_path.is_file() {
+        // A deleted assignment must not be resurrected from the legacy file.
+        let state = match open_db(&settings_path, false).and_then(|conn| {
+            let state = read_sqlite_project_state(&conn)?;
+            if target_provider == "cpa-gui" {
+                match sync_api_sidebar(&conn, &state, true) {
+                    Ok(n) => sidebar_needed = n > 0,
+                    Err(e) if strict => return Err(e),
+                    Err(e) => warnings.push(e),
+                }
+            }
+            Ok(state)
+        }) {
+            Ok(state) => Some(state),
+            Err(e) if strict => return Err(e),
+            Err(e) => {
+                warnings.push(e);
+                None
+            }
+        };
+        (state, None)
+    } else {
+        let (state, gs_warnings) = read_global_state_tolerant(codex_home);
+        warnings.extend(gs_warnings);
+        let plan = state.as_ref().and_then(plan_global_state_normalization);
+        (state, plan)
+    };
     let projectless = global_state_obj
         .as_ref()
         .map(extract_projectless_thread_ids)
         .unwrap_or_default();
-    let global_state_plan = global_state_obj
-        .as_ref()
-        .and_then(plan_global_state_normalization);
 
     let (database_paths, db_warnings) = discover_database_paths(codex_home, false);
+    if strict && !db_warnings.is_empty() { return Err(db_warnings.join("\n")); }
     warnings.extend(db_warnings);
 
     let (mut non_root_ids, attached_ids, non_root_warnings) =
         collect_non_root_and_attached_thread_ids(&database_paths, &rollout_subagents);
     warnings.extend(non_root_warnings);
-    let catalog_records = collect_catalog_thread_records(&database_paths, &mut non_root_ids, &attached_ids);
+    let assignments = local_project_assignments(codex_home, global_state_obj.as_ref(), &projectless);
+    let catalog_records = collect_catalog_thread_records(&database_paths, &assignments, &mut non_root_ids, &attached_ids);
 
     let empty_skipped = HashSet::new();
     let (sqlite_updates_needed, count_warnings) = run_sqlite_repairs(
@@ -2614,6 +2887,7 @@ where
         true,
     )?;
     let sqlite_scan_incomplete = !count_warnings.is_empty();
+    if strict && sqlite_scan_incomplete { return Err(count_warnings.join("\n")); }
     warnings.extend(count_warnings);
 
     let history_dbs = discover_thread_history_databases(codex_home);
@@ -2623,6 +2897,7 @@ where
         .collect();
     let (preexisting_shrunk_ids, history_scan_warnings) =
         scan_shrunk_history_projections(&history_dbs, &decoded_len_by_physical);
+    if strict && !history_scan_warnings.is_empty() { return Err(history_scan_warnings.join("\n")); }
     warnings.extend(history_scan_warnings);
 
     let changed_repairs: Vec<&RolloutRepair> = repairs.iter().filter(|r| r.changed).collect();
@@ -2634,6 +2909,7 @@ where
     affected_history_ids.extend(remap_history_ids.iter().cloned());
 
     let needs_work = !changed_repairs.is_empty()
+        || sidebar_needed
         || sqlite_updates_needed > 0
         || sqlite_scan_incomplete
         || global_state_plan.is_some()
@@ -2643,16 +2919,25 @@ where
         None
     } else {
         emit("backingUp", 45, 0, changed_repairs.len());
+        let mut backup_paths = database_paths.clone();
+        if sidebar_needed && !backup_paths.contains(&settings_path) {
+            backup_paths.push(settings_path.clone());
+        }
         let summary = create_repair_backup(
             codex_home,
-            &database_paths,
+            &backup_paths,
             &changed_repairs,
             &history_dbs,
             &remap_history_ids,
             &preexisting_shrunk_ids,
             "provider-repair",
             target_provider,
+            phase_progress(&mut emit, "backingUp", 45, 15, changed_repairs.len()),
         )?;
+        if strict && (!summary.skipped_dbs.is_empty() || !summary.skipped_history_dbs.is_empty()
+            || !summary.skipped_locked_rollout_indices.is_empty()) {
+            return Err(format!("Incomplete session backup. Quit Codex and retry. Backup: {}", summary.dir.display()));
+        }
         warnings.extend(summary.warnings.iter().cloned());
         Some(summary)
     };
@@ -2702,28 +2987,37 @@ where
         eligible_rewrites.push((idx, repair));
     }
 
+    // Workers share the batch coordination lock but still check individual thread locks.
+    let coordination = if eligible_rewrites.is_empty() {
+        Vec::new()
+    } else {
+        crate::rollout::acquire_batch_coordination(codex_home)?
+    };
     emit("rewriting", 60, 0, eligible_rewrites.len());
     let mut written: Vec<(&RolloutRepair, PathBuf)> = Vec::new();
     let mut offset_rewrites: HashMap<String, RolloutOffsetRewrite> = HashMap::new();
 
     let rollback_written = |written: &[(&RolloutRepair, PathBuf)]| {
         for (repair, backup_file) in written.iter().rev() {
-            if let Ok(bytes) = fs::read(backup_file) {
-                let _ = ecpa_runtime::write_bytes_atomically(&repair.path, &bytes);
-                restore_modified_time(&repair.path, repair.original_mtime);
-            }
+            let _ = restore_rollout_backup(repair, backup_file);
         }
     };
 
-    let rewrite_results = par_map(&eligible_rewrites, 4, |(_, repair)| {
-        rewrite_rollout_provider(codex_home, repair, target_provider)
+    // Multiple physical rollouts can share one logical writer lock.
+    let mut ids = HashSet::new();
+    let overlapping = eligible_rewrites.iter().any(|(_, r)| {
+        let logical = r.logical_thread_id.as_deref();
+        let physical = r.physical_thread_id.as_deref();
+        logical.is_some_and(|id| !ids.insert(id))
+            || (physical != logical && physical.is_some_and(|id| !ids.insert(id)))
     });
+    let workers = if overlapping { 1 } else { REPAIR_WORKERS };
+    let rewrite_results = par_map(&eligible_rewrites, workers, |(_, repair)| {
+        rewrite_rollout_provider(codex_home, repair, target_provider, !history_dbs.is_empty())
+    }, phase_progress(&mut emit, "rewriting", 60, 15, eligible_rewrites.len()));
 
     let mut first_fatal = None;
-    let rewrite_total = eligible_rewrites.len().max(1);
-    for (step, ((orig_idx, repair), res)) in
-        eligible_rewrites.iter().zip(rewrite_results).enumerate()
-    {
+    for ((orig_idx, repair), res) in eligible_rewrites.iter().zip(rewrite_results) {
         let backup_file = rollout_backup_map.get(orig_idx).cloned().unwrap_or_default();
         match res {
             Ok(RolloutWriteOutcome::Written(offset_info)) => {
@@ -2747,14 +3041,14 @@ where
             Err(e) if first_fatal.is_none() => first_fatal = Some(e),
             Err(_) => {}
         }
-        emit(
-            "rewriting",
-            60 + (((step + 1) * 15 / rewrite_total) as u8),
-            step + 1,
-            eligible_rewrites.len(),
-        );
     }
 
+    if strict && !skipped_locked_files.is_empty() {
+        first_fatal.get_or_insert_with(|| format!(
+            "Session changed or in use. Quit Codex and retry. Affected files: {}. First: {}",
+            skipped_locked_files.len(), skipped_locked_files[0]
+        ));
+    }
     if let Some(e) = first_fatal {
         rollback_written(&written);
         return Err(format!(
@@ -2792,7 +3086,7 @@ where
         .as_ref()
         .map(|s| s.skipped_dbs.clone())
         .unwrap_or_default();
-    let sqlite_rows_updated = match run_sqlite_repairs(
+    let mut sqlite_rows_updated = match run_sqlite_repairs(
         &database_paths,
         &skipped_dbs,
         &repairs,
@@ -2804,6 +3098,11 @@ where
         false,
     ) {
         Ok((updated, lock_warnings)) => {
+            // Never overwrite a database another process has opened since preflight.
+            if strict && !lock_warnings.is_empty() {
+                let backup = backup_summary.as_ref().map(|s| s.dir.display().to_string()).unwrap_or_default();
+                return Err(format!("Session sync incomplete. Quit Codex and retry. Backup: {backup}. {}", lock_warnings.join("\n")));
+            }
             warnings.extend(lock_warnings);
             updated.saturating_add(history_rows_updated)
         }
@@ -2811,7 +3110,10 @@ where
             rollback_written(&written);
             if let Some(summary) = backup_summary.as_ref() {
                 restore_thread_history_backup_rows(&summary.dir);
-                restore_sqlite_databases(&summary.backed_up_dbs);
+                // The sidebar transaction has not started; leave live preferences alone.
+                let session_dbs: Vec<_> = summary.backed_up_dbs.iter()
+                    .filter(|(path, _)| path != &settings_path).cloned().collect();
+                restore_sqlite_databases(&session_dbs);
             }
             return Err(format!(
                 "Failed to update session database; rollback attempted and backup retained: {e}"
@@ -2819,6 +3121,20 @@ where
         }
     };
 
+    if sidebar_needed && backup_summary.as_ref().is_some_and(|s| {
+        s.backed_up_dbs.iter().any(|(path, _)| path == &settings_path)
+    }) {
+        // Re-read inside the transaction so an intervening sidebar edit is preserved.
+        match in_tx(&settings_path, "API sidebar synchronization", |tx| {
+            let state = read_sqlite_project_state(tx)?;
+            sync_api_sidebar(tx, &state, false)
+        }) {
+            Ok(n) => sqlite_rows_updated += n,
+            Err(e) if strict => return Err(format!("Session metadata updated but API sidebar sync failed: {e}")),
+            Err(e) => warnings.push(format!("Skipped API sidebar synchronization: {e}")),
+        }
+    }
+    drop(coordination);
     // Normalize workspace paths in `.codex-global-state.json` if needed and backed up safely.
     if let Some(next_state) = global_state_plan {
         let can_write_global_state = backup_summary
@@ -2840,6 +3156,24 @@ where
         }
     }
 
+    // Read the published files independently of the repair plan, including protected ancestors.
+    emit("verifying", 90, 0, total);
+    let final_paths = collect_rollout_files(codex_home)?;
+    let checked_files = final_paths.len();
+    if final_paths != rollout_paths {
+        warnings.push("Session files changed during synchronization. Quit Codex and retry.".into());
+    }
+    let checks = par_map(&final_paths, REPAIR_WORKERS, |path| {
+        matches!(scan_rollout_provider(path, target_provider),
+            Ok(RolloutScanOutcome::Matched(r)) if !r.changed || r.is_subagent)
+    }, phase_progress(&mut emit, "verifying", 90, 9, checked_files));
+    let unresolved_files = final_paths.iter().zip(checks)
+        .filter(|(_, ok)| !ok)
+        .map(|(path, _)| path.to_string_lossy().into_owned()).collect();
+    let mismatched_rows = match provider_mismatch_count(codex_home, target_provider, &rollout_subagents) {
+        Ok(count) => Some(count),
+        Err(error) => { warnings.push(error); None }
+    };
     let backup_path = backup_summary.map(|s| s.dir);
     if backup_path.is_some() {
         prune_repair_backups(codex_home)?;
@@ -2849,6 +3183,7 @@ where
     emit("complete", 100, total, total);
     Ok(CodexSessionRepairResult {
         target_provider: target_provider.to_string(),
+        checked_files, unresolved_files, mismatched_rows,
         changed_rollout_files: written.len(),
         sqlite_rows_updated,
         skipped_locked_files,

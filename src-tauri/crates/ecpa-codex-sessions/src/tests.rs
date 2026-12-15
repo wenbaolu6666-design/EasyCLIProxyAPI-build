@@ -29,7 +29,8 @@ impl TestCodexHome {
     pub(crate) fn path(&self, rel: &str) -> PathBuf { self.root.join(rel) }
 
     pub(crate) fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
-        let p = self.root.join(rel);
+        // Match the native separators returned by directory enumeration.
+        let p = self.root.join(Path::new(rel).components().collect::<PathBuf>());
         if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
         fs::write(&p, data).unwrap();
         p
@@ -269,6 +270,72 @@ fn deletion_skips_optional_columns_and_handles_transaction_failures() {
 }
 
 #[test]
+fn provider_repair_streams_parallel_rollouts_and_reports_each_phase() {
+    let home = TestCodexHome::new("stream-repair");
+    let message = format!("{{\"type\":\"event_msg\",\"payload\":{{\"text\":\"{}\"}}}}\n", "x".repeat(8192));
+    let body = message.repeat(64);
+    let mut paths = Vec::new();
+    for n in 0..8 {
+        let meta = json!({"type":"session_meta", "payload":{"id":format!("thread-{n}"),"model_provider":"openai"}});
+        let input = format!("{meta}\n{body}");
+        // Alternate plain and compressed content, even with the same extension.
+        let bytes = if n % 2 == 0 { input.into_bytes() } else { zstd::encode_all(input.as_bytes(), 3).unwrap() };
+        paths.push(home.write(&format!("sessions/rollout-{n}.jsonl"), bytes));
+    }
+    let coord = home.write("thread-writer-locks/.coordination.lock", b"");
+    let external = fs::OpenOptions::new().read(true).write(true).open(&coord).unwrap();
+    external.try_lock().unwrap();
+    let blocked = crate::repair::sync_history_from_home(&home.root, "cpa-gui", true, |_| {});
+    assert!(matches!(blocked, Err(e) if e.contains("coordination is busy")));
+    assert!(fs::read_to_string(&paths[0]).unwrap().contains("openai"));
+    drop(external);
+    let mut events = Vec::new();
+    let result = crate::repair::sync_history_from_home(&home.root, "cpa-gui", true, |p| events.push(p)).unwrap();
+    assert!(coord.is_file());
+    assert_eq!(result.changed_rollout_files, paths.len());
+    assert!(events.windows(2).all(|w| w[0].percent <= w[1].percent));
+    for phase in ["scanning", "backingUp", "rewriting"] {
+        assert!(events.iter().any(|p| p.phase == phase && p.processed == paths.len() && p.total == paths.len()));
+    }
+    for (n, path) in paths.iter().enumerate() {
+        let raw = fs::read(path).unwrap();
+        let (plain, compressed) = crate::rollout::decode_rollout_bytes(&raw, false, "test").unwrap();
+        assert_eq!(compressed, n % 2 == 1);
+        let (meta, rest) = std::str::from_utf8(&plain).unwrap().split_once('\n').unwrap();
+        assert_eq!(serde_json::from_str::<Value>(meta).unwrap()["payload"]["model_provider"], "cpa-gui");
+        assert_eq!(rest, body);
+    }
+    assert_eq!(fs::read_dir(home.path("sessions")).unwrap().count(), paths.len());
+}
+
+#[test]
+fn configuration_sync_retries_locked_history_without_moving_its_sqlite_index() {
+    let h = TestCodexHome::new("config-sync");
+    h.write("config.toml", "model_provider = \"cpa-gui\"\n");
+    let original = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"openai\"}}\n";
+    let rollout = h.write("sessions/rollout.jsonl", original);
+    h.seed_threads_db(&rollout);
+    let other = h.write("archived_sessions/rollout-other.jsonl", original.replace("thread-1", "thread-2"));
+    let lock = h.write("thread-writer-locks/thread-1.lock", b"");
+    let file = fs::OpenOptions::new().read(true).write(true).open(lock).unwrap();
+    file.try_lock().unwrap();
+    let sync = || crate::repair::sync_history_from_home(&h.root, "cpa-gui", true, |_| {});
+    let provider = || h.query::<String>("state_5.sqlite", "SELECT model_provider FROM threads WHERE id='thread-1'", [], |r| r.get(0));
+    assert!(sync().is_err());
+    assert_eq!(provider(), "openai");
+    assert_eq!(fs::read_to_string(&rollout).unwrap(), original);
+    assert!(fs::read_to_string(&other).unwrap().contains("openai"));
+    drop(file);
+    let result = sync().unwrap();
+    assert_eq!(result.changed_rollout_files, 2);
+    assert_eq!(provider(), "cpa-gui");
+    let backup = PathBuf::from(result.backup_path.unwrap());
+    assert!(backup.join("config.toml").is_file());
+    assert!(backup.join("databases/state_5.sqlite").is_file());
+    assert_eq!(sync().unwrap().changed_rollout_files, 0);
+}
+
+#[test]
 fn provider_repair_rollout_sqlite_projectless_no_change_and_crlf() {
     // Updates rollout + sqlite, preserves projectless cwd
     let h = TestCodexHome::new("repair");
@@ -325,7 +392,10 @@ fn provider_repair_thread_settings_and_local_catalog_backup() {
         INSERT INTO local_thread_catalog_hosts VALUES ('local', 'local'), ('chatgpt:account', 'chatgpt'), ('ssh:box', 'ssh');
         INSERT INTO local_thread_catalog VALUES ('local', 'thread-1', 'openai'), ('chatgpt:account', 'cloud-1', NULL), ('ssh:box', 'remote-1', 'openai');
     ");
-    assert_eq!(repair_codex_session_metadata_from_home(&h.root, "cpa-gui", |_| {}).unwrap().changed_rollout_files, 1);
+    assert_eq!(crate::repair::provider_mismatch_count(&h.root, "cpa-gui", &HashSet::new()).unwrap(), 2);
+    let result = repair_codex_session_metadata_from_home(&h.root, "cpa-gui", |_| {}).unwrap();
+    assert_eq!((result.checked_files, result.changed_rollout_files, result.mismatched_rows), (1, 1, Some(0)));
+    assert!(result.unresolved_files.is_empty());
     let updated = fs::read_to_string(&rollout).unwrap();
     assert!(!updated.contains("\"model_provider_id\":\"openai\"") && updated.contains("\"model_provider_id\":\"cpa-gui\""));
     let provider_of = |t: &str| h.query::<Option<String>>("sqlite/codex-dev.db", "SELECT model_provider FROM local_thread_catalog WHERE thread_id = ?1", [t], |r| r.get(0));
@@ -339,6 +409,43 @@ fn provider_repair_thread_settings_and_local_catalog_backup() {
     assert_eq!((res.changed_rollout_files, res.sqlite_rows_updated), (0, 1));
     let backed = Connection::open(PathBuf::from(res.backup_path.expect("catalog rewrite needs backup")).join("databases/sqlite/codex-dev.db")).unwrap();
     assert_eq!(backed.query_row("SELECT model_provider FROM local_thread_catalog", [], |r| r.get::<_, String>(0)).unwrap(), "openai");
+}
+
+#[test]
+fn deep_sync_preserves_windows_bom_and_reports_unrecognized_rollouts() {
+    let h = TestCodexHome::new("sync-bom");
+    let path = h.write("sessions/rollout-old.jsonl", "\u{feff}{\"type\":\"session_meta\",\"payload\":{\"model_provider\":\"openai\"}}\r\n");
+    let unknown = h.write("sessions/rollout-unknown.jsonl", "{}\n");
+    let result = crate::repair::sync_history_from_home(&h.root, "cpa-gui", true, |_| {}).unwrap();
+    assert_eq!(result.checked_files, 2);
+    assert_eq!(result.unresolved_files, vec![unknown.to_string_lossy().to_string()]);
+    let content = fs::read_to_string(path).unwrap();
+    assert!(content.starts_with('\u{feff}') && content.ends_with("\r\n") && content.contains("cpa-gui"));
+}
+
+#[test]
+fn deep_sync_finds_file_only_residue_and_rechecks_published_files_and_index() {
+    let h = TestCodexHome::new("sync-residue");
+    let stale = concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"thread-1\",\"model_provider\":\"cpa-gui\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_settings\":{\"model_provider_id\":null}}}\n"
+    );
+    let path = h.write("archived_sessions/rollout-old.jsonl", stale);
+    h.seed_threads_db(&path);
+    h.exec("state_5.sqlite", "UPDATE threads SET model_provider='cpa-gui'");
+    assert_eq!(crate::repair::provider_mismatch_count(&h.root, "cpa-gui", &HashSet::new()).unwrap(), 0);
+    let result = crate::repair::sync_history_from_home(&h.root, "cpa-gui", true, |progress| {
+        if progress.phase == "verifying" && progress.processed == 0 {
+            assert!(fs::read_to_string(&path).unwrap().contains("\"model_provider_id\":\"cpa-gui\""));
+            fs::write(&path, stale).unwrap();
+            h.exec("state_5.sqlite", "UPDATE threads SET model_provider='openai'");
+        }
+    }).unwrap();
+    assert_eq!(result.unresolved_files, vec![path.to_string_lossy().to_string()]);
+    assert_eq!(result.mismatched_rows, Some(1));
+    let retry = crate::repair::sync_history_from_home(&h.root, "cpa-gui", true, |_| {}).unwrap();
+    assert!(retry.unresolved_files.is_empty());
+    assert_eq!(retry.mismatched_rows, Some(0));
 }
 
 #[test]
@@ -361,6 +468,7 @@ fn repair_backup_wal_vacuum_rotation_and_lock_detection() {
         &HashSet::new(),
         "provider-repair",
         "cpa-gui",
+        |_| {},
     )
     .unwrap();
     let backed_db = backup.dir.join("databases/state_5.sqlite");
@@ -585,6 +693,7 @@ fn provider_repair_heals_shrunk_projection_and_protects_history_base_ancestors()
     );
 
     let res = repair_codex_session_metadata_from_home(&h.root, "cpa-gui", |_| {}).unwrap();
+    assert_eq!(res.unresolved_files.len(), 1);
     // Only the head rollout is rewritten; ancestor is strictly preserved untouched!
     assert_eq!(res.changed_rollout_files, 1);
     assert_eq!(fs::read(&anc_path).unwrap(), anc_bytes);
@@ -622,6 +731,112 @@ fn provider_repair_heals_shrunk_projection_and_protects_history_base_ancestors()
         ),
         head_text.len() as i64
     );
+}
+
+#[test]
+fn provider_repair_restores_explicit_local_projects_across_switches() {
+    let h = TestCodexHome::new("repair-projects");
+    let local = json!({"projectKind":"local", "projectId":"legacy"});
+    h.write(".codex-global-state.json", json!({
+        "app-server-project-id-by-legacy-project-id-by-host": {
+            (format!("local:{}", h.root.display())): {"legacy":"new", "deleted":"gone"},
+            "local:other": {"legacy":"other"}
+        },
+        "thread-project-assignments": {
+            "root":local, "keep":local, "free":local,
+            "remote":{"projectKind":"remote", "projectId":"legacy"},
+            "deleted":{"projectKind":"local", "projectId":"deleted"}
+        },
+        "projectless-thread-ids":["free"]
+    }).to_string());
+    h.exec("state_5.sqlite", "CREATE TABLE projects(id TEXT PRIMARY KEY);
+        INSERT INTO projects VALUES ('new'), ('other');
+        CREATE TABLE threads(id TEXT PRIMARY KEY, model_provider TEXT DEFAULT 'cpa-gui', project_id TEXT);
+        INSERT INTO threads(id,project_id) VALUES ('root',NULL), ('keep','other'), ('free',NULL), ('remote',NULL), ('deleted',NULL);");
+    h.exec("sqlite/codex.db", "CREATE TABLE local_thread_catalog(host_id TEXT, thread_id TEXT, model_provider TEXT, project_id TEXT);
+        INSERT INTO local_thread_catalog VALUES ('local','root','cpa-gui',NULL), ('ssh:box','root','openai',NULL), ('local','keep','cpa-gui','other');");
+    for provider in ["cpa-gui", "openai", "cpa-gui"] {
+        repair_codex_session_metadata_from_home(&h.root, provider, |_| {}).unwrap();
+        for (db, table, id) in [("state_5.sqlite", "threads", "id"), ("sqlite/codex.db", "local_thread_catalog", "thread_id")] {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE project_id IS NOT NULL");
+            assert_eq!(h.query::<i64>(db, &sql, [], |r| r.get(0)), 2);
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE model_provider=?1 AND (({id}='root' AND project_id='new') OR ({id}='keep' AND project_id='other'))");
+            assert_eq!(h.query::<i64>(db, &sql, [provider], |r| r.get(0)), 2);
+        }
+    }
+}
+
+#[test]
+fn provider_repair_merges_shared_local_and_remote_projects_only_into_api_sidebar() {
+    let h = TestCodexHome::new("sidebar-sync");
+    let db = ".codex-global-state.sqlite";
+    let api = "electron-owner-atoms:signed-out";
+    let oauth = "electron-owner-atoms:other";
+    let key = "unified-sidebar-project-order-v1";
+    h.exec(db, "CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key));");
+    for (scope, name, value) in [
+        ("global", "project-order", json!(["remote","recent","gone","pin","existing"])),
+        ("global", "local-projects", json!({"recent":{},"existing":{},"pin":{}})),
+        ("global", "pinned-project-ids", json!(["pin"])),
+        ("global", "remote-projects", json!([{"id":"remote","hostId":"ssh:box"}])),
+        ("global", "thread-project-assignments", json!({"one":{"projectId":"remote"},"two":{"projectId":"recent"}})),
+        (api, key, json!(["custom","codex:project:existing"])),
+        (api, "sidebar-project-expanded-v1-codex:recent", json!(false)),
+        (oauth, key, json!(["private"])),
+    ] {
+        h.exec_params(db, "INSERT INTO settings VALUES (?1,?2,?3)", (scope, name, value.to_string()));
+    }
+    let get = |scope: &str, name: &str| h.query::<String>(db,
+        "SELECT value FROM settings WHERE scope=?1 AND key=?2", [scope, name], |r| r.get(0));
+    let repair = |provider| repair_codex_session_metadata_from_home(&h.root, provider, |_| {}).unwrap();
+    repair("openai");
+    let original = get(api, key);
+    assert_eq!(original, json!(["custom","codex:project:existing"]).to_string());
+    let result = repair("cpa-gui");
+    let backup = PathBuf::from(result.backup_path.unwrap()).join("databases").join(db);
+    let saved = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(saved.query_row("SELECT value FROM settings WHERE scope=?1 AND key=?2", [api, key], |r| r.get::<_, String>(0)).unwrap(), original);
+    assert_eq!(get(api, key), json!(["custom","codex:project:remote","codex:project:recent","codex:project:existing"]).to_string());
+    assert_eq!(get(api, "sidebar-project-expanded-v1-codex:recent"), "false");
+    assert_eq!(get(api, "sidebar-project-expanded-v1-codex:remote"), "true");
+    assert_eq!(get(oauth, key), json!(["private"]).to_string());
+    assert!(repair("cpa-gui").backup_path.is_none());
+}
+
+#[test]
+fn provider_repair_prefers_live_global_settings_over_stale_json() {
+    let h = TestCodexHome::new("sqlite-projects");
+    let db = ".codex-global-state.sqlite";
+    let mapping = json!({(format!("local:{}", h.root.display())): {"a":"current", "b":"old"}});
+    let local = json!({"projectKind":"local", "projectId":"a"});
+    let stale = json!({
+        "app-server-project-id-by-legacy-project-id-by-host": mapping,
+        "thread-project-assignments": {"removed": local},
+        "projectless-thread-ids": ["recent"]
+    }).to_string();
+    h.write(".codex-global-state.json", &stale);
+    h.exec(db, "CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key));");
+    for (key, value) in [
+        ("app-server-project-id-by-legacy-project-id-by-host", mapping),
+        ("thread-project-assignments", json!({"recent":local, "free":local})),
+        ("projectless-thread-ids", json!(["free"])),
+    ] {
+        h.exec_params(db, "INSERT INTO settings VALUES ('global',?1,?2)", (key, value.to_string()));
+    }
+    h.exec_params(db, "INSERT INTO settings VALUES ('owner','thread-project-assignments',?1)",
+        [json!({"recent":{"projectKind":"local","projectId":"b"}}).to_string()]);
+    h.exec("state_5.sqlite", "CREATE TABLE projects(id TEXT PRIMARY KEY);
+        INSERT INTO projects VALUES ('current'), ('old');
+        CREATE TABLE threads(id TEXT PRIMARY KEY, model_provider TEXT DEFAULT 'openai', project_id TEXT);
+        INSERT INTO threads(id) VALUES ('recent'), ('free'), ('removed');");
+    h.exec("sqlite/codex.db", "CREATE TABLE local_thread_catalog(host_id TEXT, thread_id TEXT, model_provider TEXT, project_id TEXT);
+        INSERT INTO local_thread_catalog VALUES ('local','recent','openai',NULL);");
+    for provider in ["cpa-gui", "openai"] {
+        repair_codex_session_metadata_from_home(&h.root, provider, |_| {}).unwrap();
+        assert_eq!(h.query::<String>("state_5.sqlite", "SELECT group_concat(id || ':' || project_id) FROM threads", [], |r| r.get(0)), "recent:current");
+        assert_eq!(h.query::<String>("sqlite/codex.db", "SELECT project_id FROM local_thread_catalog WHERE model_provider=?1", [provider], |r| r.get(0)), "current");
+        assert_eq!(fs::read_to_string(h.path(".codex-global-state.json")).unwrap(), stale);
+    }
 }
 
 #[test]

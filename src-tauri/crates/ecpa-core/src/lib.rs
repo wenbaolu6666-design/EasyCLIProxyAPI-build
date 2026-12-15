@@ -239,6 +239,11 @@ pub struct ConfigFilesChangedPayload {
 }
 
 impl AgentConfigStatusCache {
+    // Windows CLI wrappers may open a console even when their parent is hidden.
+    pub fn defer_background_probes(app: &AppHandle) -> bool {
+        cfg!(windows) && app.capabilities().mode == "desktop"
+    }
+
     pub fn get(&self, port: u16, api_key: &str) -> Result<Option<Vec<AgentConfigStatus>>, String> {
         let hash = sha256_bytes(api_key.as_bytes());
         Ok(lock_mutex(&self.entry, "Agent configuration status cache")?
@@ -1661,16 +1666,18 @@ pub fn start_local_background_services(app: &AppHandle, switch_start: bool, port
         if let Some(h) = usage_app.try_state::<runtime::RegisteredUsageHooks>() { h.0.start_collector(usage_app.clone()); }
     });
 
-    let agent_app = app.clone();
-    runtime::async_runtime::spawn_blocking(move || {
-        if let Some(h) = agent_app.try_state::<runtime::RegisteredAgentHooks>() {
-            let gui = agent_app.state::<GuiConfigState>();
-            let cache = agent_app.state::<AgentConfigStatusCache>();
-            if let Err(e) = h.0.refresh_config_status_cache(&agent_app, gui.inner(), cache.inner()) {
-                eprintln!("Failed to refresh agent configuration status in the background: {e}");
+    if !AgentConfigStatusCache::defer_background_probes(app) {
+        let agent_app = app.clone();
+        runtime::async_runtime::spawn_blocking(move || {
+            if let Some(h) = agent_app.try_state::<runtime::RegisteredAgentHooks>() {
+                let gui = agent_app.state::<GuiConfigState>();
+                let cache = agent_app.state::<AgentConfigStatusCache>();
+                if let Err(e) = h.0.refresh_config_status_cache(&agent_app, gui.inner(), cache.inner()) {
+                    eprintln!("Failed to refresh agent configuration status in the background: {e}");
+                }
             }
-        }
-    });
+        });
+    }
 
     let core_app = app.clone();
     let runtime_update_ack = portable_update_ack;

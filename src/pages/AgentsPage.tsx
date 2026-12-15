@@ -1129,6 +1129,12 @@ export function AgentsPage({ embedded = false, onConfigurationApplied }: { embed
     <div className="agent-save-bar">
       {configurationFeedback}
       <div className={`agent-save-actions${!isPiClient ? ' agent-codex-save-actions' : ''}`}>
+        {!embedded && selected === 'codex' && !configDirectories.codex && (
+          <button type="button" className="secondary-button" disabled={busy}
+            onClick={() => setActiveSubpage('sessions')}>
+            {t('agents.sessions.repairTitle')}
+          </button>
+        )}
         {!isPiClient ? (
           <button type="button" className="secondary-button agent-close-configuration"
             title={connectionState === 'invalid' ? t('agents.modify.invalid') : t(selected === 'codex' ? 'agents.modify.closeHint' : 'agents.clearIntegration.description')}
@@ -1483,7 +1489,7 @@ export function AgentsPage({ embedded = false, onConfigurationApplied }: { embed
                   key={selected} client={selected} pi={isPiClient} codex={selected === 'codex'} busyAction={busyAction}
                   codexApprovalModelControl={selected === 'codex' ? <CodexApprovalModelControl disabled={busy || loading || hasPendingChanges || Boolean(activeStatus?.codexNativeOauth)} onBusyChange={(v) => setBusyAction(v ? 'approval-model' : null)} /> : null}
                   codexRemoteCompactionControl={selected === 'codex' ? <CodexRemoteCompactionSwitch enabled={Boolean(activeStatus?.codexRemoteCompaction)} builtinProvider={Boolean(activeStatus?.codexOpenaiProvider)} disabled={busy || loading || hasPendingChanges || !activeStatus?.configured || Boolean(activeStatus?.codexNativeOauth)} onBusyChange={(v) => setBusyAction(v ? 'remote-compaction' : null)} onChanged={codexFieldUpdater('codexRemoteCompaction')} /> : null}
-                  codexProviderControl={selected === 'codex' ? <CodexProviderSwitch enabled={Boolean(activeStatus?.codexOpenaiProvider)} disabled={busy || loading || hasPendingChanges || (!activeStatus?.configured && !activeStatus?.codexOpenaiProvider)} onBusyChange={(v) => setBusyAction(v ? 'native-oauth' : null)} onChanged={codexFieldUpdater('codexOpenaiProvider')} /> : null}
+                  codexProviderControl={selected === 'codex' && oauthConfiguration ? <CodexProviderSwitch enabled={Boolean(activeStatus?.codexOpenaiProvider)} disabled={busy || loading || hasPendingChanges || (!activeStatus?.configured && !activeStatus?.codexOpenaiProvider)} onBusyChange={(v) => setBusyAction(v ? 'native-oauth' : null)} onChanged={codexFieldUpdater('codexOpenaiProvider')} /> : null}
                   configDirectory={configDirectories[selected] ?? ''} onSaveConfigDirectory={(dir) => void saveConfigDirectory(dir)} onChooseConfigDirectory={() => void chooseConfigDirectory()}
                   executablePath={executablePaths[selected] ?? ''} onChooseExecutablePath={() => void chooseExecutablePath()} onClearExecutablePath={() => clearExecutablePath()}
                   dualTargets={hasIndependentCliAndApp} desktopExecutablePath={executablePaths[`${selected}:app`] ?? ''} onChooseDesktopExecutablePath={() => void chooseExecutablePath(true)} onClearDesktopExecutablePath={() => clearExecutablePath(true)}

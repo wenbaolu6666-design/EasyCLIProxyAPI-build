@@ -142,9 +142,17 @@ pub(crate) fn open_rollout_reader(path: &Path) -> io::Result<(Box<dyn Read>, boo
 pub(crate) fn stream_rollout_lines(
     path: &Path,
     err_ctx: &str,
-    mut on_line: impl FnMut(&[u8]) -> Result<(), String>,
+    on_line: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(bool, u64), String> {
     let (reader, compressed) = open_rollout_reader(path).map_err(|e| format!("{err_ctx}: {e}"))?;
+    Ok((compressed, stream_reader_lines(reader, err_ctx, on_line)?))
+}
+
+pub(crate) fn stream_reader_lines(
+    reader: impl Read,
+    err_ctx: &str,
+    mut on_line: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u64, String> {
     let mut buffered = BufReader::with_capacity(BUF_READ_CAP, reader);
     let mut buf = Vec::with_capacity(4096);
     let mut total_bytes = 0u64;
@@ -164,7 +172,7 @@ pub(crate) fn stream_rollout_lines(
         }
         on_line(&buf)?;
     }
-    Ok((compressed, total_bytes))
+    Ok(total_bytes)
 }
 
 pub(crate) fn decode_rollout_bytes(
@@ -208,6 +216,14 @@ pub(crate) fn encode_rollout_bytes(
 
 /// Acquires non-blocking advisory locks on any existing Codex writer-lock files for
 /// the given thread IDs. Returns `Ok(None)` when another process currently holds a lock.
+pub(crate) fn acquire_batch_coordination(codex_home: &Path) -> Result<Vec<File>, String> {
+    let path = codex_home.join("thread-writer-locks/.coordination.lock");
+    if !path.is_file() { return Ok(Vec::new()); }
+    try_lock_files(vec![path])?.ok_or_else(|| {
+        "Codex writer coordination is busy. Quit Codex and retry.".to_string()
+    })
+}
+
 pub(crate) fn try_acquire_existing_writer_locks(
     codex_home: &Path,
     thread_ids: &[&str],
@@ -216,11 +232,7 @@ pub(crate) fn try_acquire_existing_writer_locks(
     if !lock_dir.is_dir() {
         return Ok(Some(Vec::new()));
     }
-    let mut candidates = Vec::with_capacity(thread_ids.len() + 1);
-    let coord = lock_dir.join(".coordination.lock");
-    if coord.is_file() {
-        candidates.push(coord);
-    }
+    let mut candidates = Vec::with_capacity(thread_ids.len());
     for id in thread_ids {
         let trimmed = id.trim();
         if trimmed.is_empty()
@@ -235,6 +247,10 @@ pub(crate) fn try_acquire_existing_writer_locks(
             candidates.push(path);
         }
     }
+    try_lock_files(candidates)
+}
+
+fn try_lock_files(candidates: Vec<PathBuf>) -> Result<Option<Vec<File>>, String> {
     let mut held = Vec::with_capacity(candidates.len());
     for lock_path in candidates {
         let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
