@@ -82,6 +82,7 @@ jobs:
             release_tag="v${base_version}-pr.${PR_NUMBER}.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
             version="$(node scripts/version.mjs "${release_tag#v}")"
           elif [ -z "$release_tag" ]; then
+            source_version="${source_version%%[-+]*}-test.credential-filter.1"
             release_tag="v$source_version"
             version="$source_version"
           else
