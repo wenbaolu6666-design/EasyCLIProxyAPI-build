@@ -82,8 +82,8 @@ jobs:
             release_tag="v${base_version}-pr.${PR_NUMBER}.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
             version="$(node scripts/version.mjs "${release_tag#v}")"
           elif [ -z "$release_tag" ]; then
-            release_tag="v$source_version"
-            version="$source_version"
+            version="${source_version%%[-+]*}-test.long-plugin-dialog.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+            release_tag="v$version"
           else
             tag_version="${release_tag#v}"
             version="$(node scripts/version.mjs "$tag_version")"
