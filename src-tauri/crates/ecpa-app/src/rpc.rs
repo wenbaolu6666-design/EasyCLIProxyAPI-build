@@ -27,8 +27,7 @@ pub async fn dispatch(app: AppHandle, command: &str, args: Value) -> RpcResult {
             None => return Err(Value::String(format!("Unknown command: {command}"))),
         }
     } else {
-        lookup_local(command)
-            .ok_or_else(|| Value::String(format!("Unknown command: {command}")))?
+        lookup_local(command).ok_or_else(|| Value::String(format!("Unknown command: {command}")))?
     };
     handler(app, args).await
 }
@@ -78,6 +77,7 @@ ecpa_core::runtime::rpc_routes! {
             open_mcp_skills_directory,
         ],
         ecpa_tools::agent_skills => [list_skills, get_skill_detail, set_skill_enabled],
+        ecpa_tools::agent_tools => [list_agent_tool_clients_command, sync_mcp_server_to_clients, sync_skill_to_clients],
         ecpa_antigravity => [
             antigravity_bridge_get_status, antigravity_bridge_save_settings,
             antigravity_bridge_discover_models, antigravity_bridge_add_models,
@@ -211,8 +211,14 @@ mod tests {
             "repair_pi_provider",
             "uninstall_pi_provider",
         ] {
-            assert!(lookup_local(pi_cmd).is_some(), "missing local route: {pi_cmd}");
-            assert!(lookup_remote(pi_cmd).is_some(), "missing remote route: {pi_cmd}");
+            assert!(
+                lookup_local(pi_cmd).is_some(),
+                "missing local route: {pi_cmd}"
+            );
+            assert!(
+                lookup_remote(pi_cmd).is_some(),
+                "missing remote route: {pi_cmd}"
+            );
         }
         assert!(!is_known_command("__nonexistent_command__"));
     }

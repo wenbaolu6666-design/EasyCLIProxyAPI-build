@@ -425,3 +425,39 @@
 .mcp-form-dialog.config-dialog > .config-dialog-actions { flex: 0 0 auto; padding: 16px 20px; border-top: 1px solid var(--border-color); }
 .mcp-form-dialog.config-dialog > .config-dialog-actions button { height: auto; min-height: 36px; }
 }
+
+.mcp-client-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+.mcp-client-picker--inline { padding-top: 0; }
+.mcp-client-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.mcp-client-option:has(input:checked) {
+  border-color: var(--primary-color);
+  background: var(--ui-accent-soft);
+  color: var(--primary-color);
+}
+.mcp-client-option input { accent-color: var(--primary-color); }
+.mcp-client-option small { color: var(--text-tertiary); }
+.mcp-target-chip-row {
+  display: block;
+  font-size: 11px;
+  color: var(--primary-color);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.skill-detail-targets { color: var(--text-secondary); font-size: 12px; }

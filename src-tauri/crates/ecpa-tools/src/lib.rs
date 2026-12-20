@@ -1,4 +1,5 @@
 pub mod agent_skills;
+pub mod agent_tools;
 pub mod desktop_theme;
 pub mod mcp_servers;
 

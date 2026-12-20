@@ -46,6 +46,7 @@ const messages = {
   noServersDetailHint: ["添加服务器后将在此显示详情。", "Server details will appear here after you add one.", "サーバーを追加すると、ここに詳細が表示されます。", "После добавления сервера здесь появятся его подробности.", "Os detalhes aparecerão aqui depois que você adicionar um servidor."],
   selectServerHint: ["从左侧列表选择一个 MCP 服务器查看详情，或点击新建服务器。", "Select an MCP server from the list to view details, or add a new server.", "リストから MCP サーバーを選択して詳細を表示するか、新しいサーバーを追加してください。", "Выберите сервер MCP в списке, чтобы увидеть подробности, или добавьте новый.", "Selecione um servidor MCP na lista para ver os detalhes ou adicione um novo servidor."],
   serverDetails: ["服务器详情", "Server Details", "サーバー詳細", "Сведения о сервере", "Detalhes do servidor"],
+  agentsLabel: ["目标智能体", "Target agents", "対象エージェント", "Целевые агенты", "Agentes de destino"],
   transport: ["传输协议", "Transport", "通信プロトコル", "Транспорт", "Transporte"],
   command: ["启动命令", "Command", "起動コマンド", "Команда", "Comando"],
   args: ["运行参数", "Arguments", "引数", "Аргументы", "Argumentos"],

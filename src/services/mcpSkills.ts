@@ -7,12 +7,21 @@ export type ImportResult = { added: number; updated: number; skipped: number; er
 export type McpServer = {
   id: string; name: string; transport: McpTransport; command: string | null; args: string[];
   env: Record<string, string>; url: string | null; headers: Record<string, string>;
-  enabled: boolean; description: string | null;
+  enabled: boolean; description: string | null; clients: string[];
 };
 
 export type SkillEntry = {
   id: string; name: string; description: string; path: string; root: string;
-  source: SkillSource; enabled: boolean; fileCount: number;
+  source: SkillSource; enabled: boolean; fileCount: number; clients: string[];
+};
+
+export type AgentToolClient = {
+  id: string; name: string; installed: boolean; configPath: string | null;
+  mcpSupported: boolean; skillSupported: boolean; skillsPath: string | null;
+};
+
+export type AgentToolSyncResult = {
+  client: string; configPath: string; synced: boolean; message: string;
 };
 
 const MISSING_CMD_PATTERNS = ['not implemented', 'unknown command', 'cannot find command'] as const;
@@ -26,17 +35,20 @@ export const isBackendMissingError = (error: unknown): boolean =>
   isPreviewCommandMissing(error) || errorMessage(error).toLowerCase().includes('not found');
 
 export const createEmptyMcpServer = (): McpServer => ({
-  id: '', name: '', transport: 'stdio', command: '', args: [], env: {}, url: '', headers: {}, enabled: true, description: '',
+  id: '', name: '', transport: 'stdio', command: '', args: [], env: {}, url: '', headers: {}, enabled: true, description: '', clients: [],
 });
 
 export const listMcpServers = () => invoke<McpServer[]>('list_mcp_servers');
-export const saveMcpServer = (server: McpServer) => invoke<void>('save_mcp_server', { server });
+export const saveMcpServer = (server: McpServer) => invoke<McpServer>('save_mcp_server', { server });
 export const deleteMcpServer = (id: string) => invoke<void>('delete_mcp_server', { id });
-export const setMcpServerEnabled = (id: string, enabled: boolean) => invoke<void>('set_mcp_server_enabled', { id, enabled });
+export const setMcpServerEnabled = (id: string, enabled: boolean) => invoke<McpServer>('set_mcp_server_enabled', { id, enabled });
 export const importMcpServersJson = (raw: string) => invoke<ImportResult>('import_mcp_servers_json', { raw });
 export const exportMcpServersJson = () => invoke<string>('export_mcp_servers_json');
 export const listSkills = () => invoke<SkillEntry[]>('list_skills');
-export const setSkillEnabled = (path: string, enabled: boolean) => invoke<void>('set_skill_enabled', { path, enabled });
+export const setSkillEnabled = (path: string, enabled: boolean, clients: string[] = []) => invoke<SkillEntry>('set_skill_enabled', { path, enabled, clients });
+export const listAgentToolClients = () => invoke<AgentToolClient[]>('list_agent_tool_clients_command');
+export const syncMcpServerToClients = (id: string, clients: string[]) => invoke<AgentToolSyncResult[]>('sync_mcp_server_to_clients', { id, clients });
+export const syncSkillToClients = (path: string, enabled: boolean, clients: string[]) => invoke<AgentToolSyncResult[]>('sync_skill_to_clients', { path, enabled, clients });
 export const openMcpSkillsDirectory = () => invoke<void>('open_mcp_skills_directory');
 
 export async function getSkillDetail(path: string): Promise<string> {
