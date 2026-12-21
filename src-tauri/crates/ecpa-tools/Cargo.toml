@@ -8,9 +8,12 @@ description = "Desktop theme, MCP server, and agent skill managers for EasyCLIPr
 [dependencies]
 base64.workspace = true
 ecpa-core = { path = "../ecpa-core" }
+ecpa-agents = { path = "../ecpa-agents" }
 ecpa-macros = { path = "../ecpa-macros" }
 ecpa-runtime = { path = "../ecpa-runtime" }
 json5.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
 zip.workspace = true

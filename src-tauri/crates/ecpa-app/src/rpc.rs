@@ -74,10 +74,14 @@ ecpa_core::runtime::rpc_routes! {
         ],
         ecpa_tools::mcp_servers => [
             list_mcp_servers, save_mcp_server, delete_mcp_server, set_mcp_server_enabled,
+            set_mcp_server_client_enabled,
             sync_mcp_server_to_openclaw, import_mcp_servers_json, export_mcp_servers_json,
             open_mcp_skills_directory,
         ],
-        ecpa_tools::agent_skills => [list_skills, get_skill_detail, set_skill_enabled],
+        ecpa_tools::agent_skills => [list_skills, get_skill_detail, set_skill_enabled, set_skill_client_enabled],
+        ecpa_tools::agent_tools => [
+            list_agent_tool_clients_command, detect_agent_tools_command, auto_import_agent_tools_command,
+        ],
         ecpa_antigravity => [
             antigravity_bridge_get_status, antigravity_bridge_save_settings,
             antigravity_bridge_discover_models, antigravity_bridge_add_models,

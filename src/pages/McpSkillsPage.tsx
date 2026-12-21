@@ -16,9 +16,10 @@ import { useI18n } from '../i18n';
 import { useRuntimeCapabilities } from '../services/platform';
 import { mcpSkillsText, type McpSkillsMessageKey } from '../i18n/mcpSkills';
 import {
-  deleteMcpServer, errorMessage, exportMcpServersJson, getSkillDetail, importMcpServersJson, isBackendMissingError,
-  isPreviewCommandMissing, listMcpServers, listSkills, openMcpSkillsDirectory, saveMcpServer, setMcpServerEnabled,
-  setSkillEnabled, type ImportResult, type McpServer, type McpTransport, type SkillEntry, type SkillSource,
+  autoImportAgentTools, deleteMcpServer, errorMessage, exportMcpServersJson, getSkillDetail, importMcpServersJson,
+  isBackendMissingError, isPreviewCommandMissing, listAgentToolClients, listMcpServers, listSkills,
+  openMcpSkillsDirectory, saveMcpServer, setMcpServerClientEnabled, setMcpServerEnabled, setSkillClientEnabled,
+  setSkillEnabled, type AgentToolClient, type ImportResult, type McpServer, type McpTransport, type SkillEntry, type SkillSource,
 } from '../services/mcpSkills';
 import './McpSkillsPage.css';
 
@@ -71,6 +72,7 @@ const formatExportMcpServers = (servers: McpServer[]): string => JSON.stringify(
     ...(s.env && Object.keys(s.env).length ? { env: s.env } : {}),
     ...(s.url?.trim() ? { url: s.url.trim() } : {}),
     ...(s.headers && Object.keys(s.headers).length ? { headers: s.headers } : {}),
+    ...(s.clients && Object.keys(s.clients).length ? { clients: s.clients } : {}),
   }])),
 }, null, 2);
 
@@ -99,6 +101,7 @@ function parseImportMcpServers(parsed: unknown, current: McpServer[], invalidLab
       args: Array.isArray(obj.args) ? obj.args.map(String) : [], env: toStringMap(obj.env),
       url: transport !== 'stdio' ? url : null, headers: toStringMap(obj.headers),
       enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true, description: cleanStr(obj.description) || null,
+      clients: isPlainObject(obj.clients) ? Object.fromEntries(Object.entries(obj.clients).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean')) : {},
     };
     if (idx >= 0) { nextServers[idx] = candidate; updated += 1; } else { nextServers.push(candidate); added += 1; }
   }
@@ -330,8 +333,9 @@ const ServerRow = memo(function ServerRow({ server, selected, rowError, actions 
   );
 });
 
-const ServerDetailPanel = memo(function ServerDetailPanel({ server, confirmingDelete, actions }: {
-  server: McpServer; confirmingDelete: boolean; actions: ServerActions;
+const ServerDetailPanel = memo(function ServerDetailPanel({ server, clients, confirmingDelete, actions, onClientToggle }: {
+  server: McpServer; clients: AgentToolClient[]; confirmingDelete: boolean; actions: ServerActions;
+  onClientToggle: (server: McpServer, client: string, enabled: boolean) => void;
 }) {
   const t = useMcpT();
   const rawJson = useMemo(() => JSON.stringify(server, null, 2), [server]);
@@ -380,6 +384,17 @@ const ServerDetailPanel = memo(function ServerDetailPanel({ server, confirmingDe
       <dl className="mcp-detail-grid">
         {rows.map(([key, node]) => <Fragment key={key}><dt className="mcp-grid-dt">{t(key)}</dt><dd className="mcp-grid-dd">{node}</dd></Fragment>)}
       </dl>
+      <div className="mcp-agent-targets">
+        <div className="mcp-form-field-label"><span>{t('targetAgents')}</span></div>
+        {clients.filter((client) => client.mcpSupported).map((client) => (
+          <div key={client.id} className="mcp-agent-toggle">
+            <span>{client.name}</span>
+            <Switch size="sm" checked={Boolean(server.clients?.[client.id])}
+              onChange={(event) => onClientToggle(server, client.id, event.target.checked)} />
+          </div>
+        ))}
+        {clients.filter((client) => client.mcpSupported).length === 0 && <span className="mcp-field-hint">{t('noDetectedAgents')}</span>}
+      </div>
       <details className="mcp-raw-json-details">
         <summary>
           <span>{t('rawJson')}</span>
@@ -416,8 +431,9 @@ const SkillCard = memo(function SkillCard({ skill, selected, rowError, onSelect,
   );
 });
 
-const SkillDetailPanel = memo(function SkillDetailPanel({ skill, rowError, onClose, onToggle }: {
-  skill: SkillEntry; rowError?: string; onClose: () => void; onToggle: (s: SkillEntry) => void;
+const SkillDetailPanel = memo(function SkillDetailPanel({ skill, clients, rowError, onClose, onToggle, onClientToggle }: {
+  skill: SkillEntry; clients: AgentToolClient[]; rowError?: string; onClose: () => void; onToggle: (s: SkillEntry) => void;
+  onClientToggle: (skill: SkillEntry, client: string, enabled: boolean) => void;
 }) {
   const t = useMcpT();
   const [state, setState] = useState<{ loading: boolean; detail: string | null; error: string | null }>({ loading: true, detail: null, error: null });
@@ -458,6 +474,16 @@ const SkillDetailPanel = memo(function SkillDetailPanel({ skill, rowError, onClo
           <div className="skill-detail-header-row2">
             <span className="skill-detail-path-text" title={skill.path}>{skill.path}</span>
             <CopyActionButton className="skill-copy-path-btn" text={skill.path} labelKey="copyPath" copiedKey="copiedPath" />
+          </div>
+          <div className="mcp-agent-targets mcp-agent-targets--inline">
+            {clients.filter((client) => client.skillSupported).map((client) => (
+              <div key={client.id} className="mcp-agent-toggle">
+                <span>{client.name}</span>
+                <Switch size="sm" checked={Boolean(skill.clients?.[client.id])}
+                  onChange={(event) => onClientToggle(skill, client.id, event.target.checked)} />
+              </div>
+            ))}
+            {clients.filter((client) => client.skillSupported).length === 0 && <span className="mcp-field-hint">{t('noDetectedAgents')}</span>}
           </div>
         </header>
         <div className="skill-prose-scroll">
@@ -537,6 +563,7 @@ const ServerFormDialog = memo(function ServerFormDialog({ target, servers, onClo
       args: form.transport === 'stdio' ? form.args.split('\n').map((a) => a.trim()).filter(Boolean) : [],
       env: fromKvPairs(form.env), url: form.transport !== 'stdio' ? form.url.trim() : null,
       headers: fromKvPairs(form.headers), enabled: form.enabled, description: form.description.trim() || null,
+      clients: src?.clients ?? {},
     };
     try {
       await withPreviewFallback(() => saveMcpServer(serverToSave), () => undefined);
@@ -640,6 +667,8 @@ export function McpSkillsPage() {
   const [activeTab, setActiveTab] = useState<PageTab>('mcp');
   const [servers, setServers] = useState<McpServer[]>([]);
   const [skills, setSkills] = useState<SkillEntry[]>([]);
+  const [agentClients, setAgentClients] = useState<AgentToolClient[]>([]);
+  const [importingAgentTools, setImportingAgentTools] = useState(false);
   const [loadState, setLoadState] = useState<{ loading: boolean; serversError: LoadError | null; skillsError: LoadError | null }>({
     loading: true, serversError: null, skillsError: null,
   });
@@ -664,7 +693,7 @@ export function McpSkillsPage() {
 
   const loadData = useCallback(async () => {
     setLoadState({ loading: true, serversError: null, skillsError: null });
-    const [serversRes, skillsRes] = await Promise.allSettled([listMcpServers(), listSkills()]);
+    const [serversRes, skillsRes, clientsRes] = await Promise.allSettled([listMcpServers(), listSkills(), listAgentToolClients()]);
     let serversError: LoadError | null = null;
     let skillsError: LoadError | null = null;
     if (serversRes.status === 'fulfilled') {
@@ -681,6 +710,9 @@ export function McpSkillsPage() {
     } else {
       if (!isBackendMissingError(skillsRes.reason)) skillsError = { tone: 'error', message: `${t('loadFailed')}: ${errorMessage(skillsRes.reason)}` };
       setSkills([]);
+    }
+    if (clientsRes.status === 'fulfilled') {
+      setAgentClients(Array.isArray(clientsRes.value) ? clientsRes.value : []);
     }
     setLoadState({ loading: false, serversError, skillsError });
   }, [t]);
@@ -720,7 +752,7 @@ export function McpSkillsPage() {
 
   const toggleItem = useCallback(async (
     errorKey: string, name: string, nextEnabled: boolean, noticeKey: 'serverToggled' | 'skillToggled',
-    apply: (enabled: boolean) => void, persist: (enabled: boolean) => Promise<void>,
+    apply: (enabled: boolean) => void, persist: (enabled: boolean) => Promise<unknown>,
   ) => {
     apply(nextEnabled);
     setRowErrors((prev) => { if (!prev[errorKey]) return prev; const next = { ...prev }; delete next[errorKey]; return next; });
@@ -744,8 +776,37 @@ export function McpSkillsPage() {
   const handleToggleSkill = useCallback((s: SkillEntry) => {
     void toggleItem(s.path, s.name, !s.enabled, 'skillToggled',
       (enabled) => setSkills((p) => p.map((x) => (x.path === s.path ? { ...x, enabled } : x))),
-      (enabled) => setSkillEnabled(s.path, enabled));
+      (enabled) => setSkillEnabled(s.path, enabled, s.clients));
   }, [toggleItem]);
+
+  const handleServerClientToggle = useCallback(async (server: McpServer, client: string, enabled: boolean) => {
+    try {
+      const saved = await setMcpServerClientEnabled(server.id, client, enabled);
+      setServers((prev) => prev.map((item) => item.id === saved.id ? saved : item));
+    } catch (err) { notify('error', `${t('toggleFailed')}: ${errorMessage(err)}`); }
+  }, [notify, t]);
+
+  const handleSkillClientToggle = useCallback(async (skill: SkillEntry, client: string, enabled: boolean) => {
+    try {
+      const saved = await setSkillClientEnabled(skill.path, client, enabled);
+      setSkills((prev) => prev.map((item) => item.path === saved.path ? saved : item));
+    } catch (err) { notify('error', `${t('toggleFailed')}: ${errorMessage(err)}`); }
+  }, [notify, t]);
+
+  const handleAutoImport = useCallback(async () => {
+    setImportingAgentTools(true);
+    try {
+      const result = await autoImportAgentTools();
+      const summary = t('autoImportSummary', { added: result.added, updated: result.updated, clients: result.clients.length });
+      if (result.errors.length > 0) {
+        notify('warn', `${summary} ${t('autoImportPartial', { count: result.errors.length })}`);
+      } else {
+        notify('success', summary);
+      }
+      await loadData();
+    } catch (err) { notify('error', `${t('autoImportFailed')}: ${errorMessage(err)}`); }
+    finally { setImportingAgentTools(false); }
+  }, [loadData, notify, t]);
 
   const handleDeleteServer = useCallback(async (id: string) => {
     try {
@@ -814,6 +875,9 @@ export function McpSkillsPage() {
         <nav className="mcp-nav-bar" aria-label={t('title')}>
           <Tabs variant="segmented" value={activeTab} onChange={setActiveTab} items={tabItems} />
         </nav>
+        <button type="button" className="secondary-button" disabled={importingAgentTools} onClick={() => void handleAutoImport()}>
+          <RotateCw size={14} aria-hidden="true" /><span>{t(importingAgentTools ? 'saving' : 'autoImport')}</span>
+        </button>
       </header>
 
       {actionNotice && (
@@ -885,7 +949,7 @@ export function McpSkillsPage() {
                   <div className="mcp-skeleton-grid"><SkeletonItems count={6} className="mcp-skeleton-bar" /></div>
                 </div>
               ) : selectedServer ? (
-                <ServerDetailPanel server={selectedServer} confirmingDelete={confirmingDeleteServerId === selectedServer.id} actions={serverActions} />
+                <ServerDetailPanel server={selectedServer} clients={agentClients} confirmingDelete={confirmingDeleteServerId === selectedServer.id} actions={serverActions} onClientToggle={(server, client, enabled) => void handleServerClientToggle(server, client, enabled)} />
               ) : (
                 <div className="mcp-detail-placeholder surface-panel">
                   <p className="mcp-placeholder-text">{t(servers.length === 0 ? 'noServersDetailHint' : 'selectServerHint')}</p>
@@ -939,7 +1003,7 @@ export function McpSkillsPage() {
                   </div>
                 </ListSection>
               </div>
-              {selectedSkill && <SkillDetailPanel skill={selectedSkill} rowError={rowErrors[selectedSkill.path]} onClose={handleCloseSkill} onToggle={handleToggleSkill} />}
+              {selectedSkill && <SkillDetailPanel skill={selectedSkill} clients={agentClients} rowError={rowErrors[selectedSkill.path]} onClose={handleCloseSkill} onToggle={handleToggleSkill} onClientToggle={(skill, client, enabled) => void handleSkillClientToggle(skill, client, enabled)} />}
             </div>
           </div>
         </div>

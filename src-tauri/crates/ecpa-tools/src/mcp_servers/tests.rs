@@ -15,6 +15,7 @@ fn server(id: &str, name: &str, transport: &str, target: Option<&str>) -> McpSer
         headers: BTreeMap::new(),
         enabled: true,
         description: None,
+        clients: BTreeMap::new(),
     }
 }
 
@@ -78,14 +79,25 @@ fn import_from_claude_desktop_map_shape() {
     .to_string();
 
     let result = import_mcp_servers_json_to_path(&path, raw).unwrap();
-    assert_eq!(result, ImportResult { added: 2, updated: 0, skipped: 0, errors: vec![] });
+    assert_eq!(
+        result,
+        ImportResult {
+            added: 2,
+            updated: 0,
+            skipped: 0,
+            errors: vec![]
+        }
+    );
 
     let loaded = list_mcp_servers_from_path(&path).unwrap();
     assert_eq!(loaded.len(), 2);
     assert_eq!(loaded[0].name, "filesystem");
     assert_eq!(loaded[0].transport, "stdio");
     assert_eq!(loaded[0].command.as_deref(), Some("npx"));
-    assert_eq!(loaded[0].args, vec!["-y", "@modelcontextprotocol/server-filesystem"]);
+    assert_eq!(
+        loaded[0].args,
+        vec!["-y", "@modelcontextprotocol/server-filesystem"]
+    );
     assert_eq!(loaded[0].env.get("DIR").map(String::as_str), Some("/test"));
 
     assert_eq!(loaded[1].name, "remote-server");
@@ -105,7 +117,15 @@ fn import_from_array_with_one_invalid_entry_counted_as_skipped() {
     .to_string();
 
     let result = import_mcp_servers_json_to_path(&path, raw).unwrap();
-    assert_eq!((result.added, result.updated, result.skipped, result.errors.len()), (2, 0, 1, 1));
+    assert_eq!(
+        (
+            result.added,
+            result.updated,
+            result.skipped,
+            result.errors.len()
+        ),
+        (2, 0, 1, 1)
+    );
     assert!(result.errors[0].contains("invalid-stdio"));
     assert!(result.errors[0].contains("stdio transport requires a command"));
     assert_eq!(read_servers_from_path(&path).unwrap().len(), 2);
@@ -123,13 +143,26 @@ fn export_round_trip_re_importable() {
     s1.env.insert("KEY".into(), "VAL".into());
     s1.description = Some("Description here".into());
 
-    let mut s2 = server("mcp-remote", "Remote API", "http", Some("https://example.com/mcp"));
+    let mut s2 = server(
+        "mcp-remote",
+        "Remote API",
+        "http",
+        Some("https://example.com/mcp"),
+    );
     s2.headers.insert("X-Token".into(), "secret".into());
 
     write_servers_to_path(&path1, &[s1, s2]).unwrap();
     let exported = export_mcp_servers_from_list(&read_servers_from_path(&path1).unwrap()).unwrap();
     let res = import_mcp_servers_json_to_path(&path2, exported).unwrap();
-    assert_eq!(res, ImportResult { added: 2, updated: 0, skipped: 0, errors: vec![] });
+    assert_eq!(
+        res,
+        ImportResult {
+            added: 2,
+            updated: 0,
+            skipped: 0,
+            errors: vec![]
+        }
+    );
 
     let imported = list_mcp_servers_from_path(&path2).unwrap();
     assert_eq!(imported.len(), 2);
@@ -138,7 +171,10 @@ fn export_round_trip_re_importable() {
     assert_eq!(imported[0].env.get("KEY").map(String::as_str), Some("VAL"));
     assert_eq!(imported[1].transport, "http");
     assert_eq!(imported[1].url.as_deref(), Some("https://example.com/mcp"));
-    assert_eq!(imported[1].headers.get("X-Token").map(String::as_str), Some("secret"));
+    assert_eq!(
+        imported[1].headers.get("X-Token").map(String::as_str),
+        Some("secret")
+    );
 }
 
 #[test]
@@ -172,12 +208,23 @@ fn sync_creates_mcp_servers_without_dropping_unrelated_keys() {
         config_file.to_string_lossy()
     );
 
-    let mut http = server("mcp-test-http", "test-http", "http", Some("https://example.com/mcp-endpoint"));
-    http.headers.insert("Authorization".into(), "Bearer secret".into());
+    let mut http = server(
+        "mcp-test-http",
+        "test-http",
+        "http",
+        Some("https://example.com/mcp-endpoint"),
+    );
+    http.headers
+        .insert("Authorization".into(), "Bearer secret".into());
     http.enabled = false;
     sync_mcp_server_to_openclaw_config(&http, &config_file).unwrap();
 
-    let sse = server("mcp-test-sse", "test-sse", "sse", Some("https://example.com/sse-endpoint"));
+    let sse = server(
+        "mcp-test-sse",
+        "test-sse",
+        "sse",
+        Some("https://example.com/sse-endpoint"),
+    );
     sync_mcp_server_to_openclaw_config(&sse, &config_file).unwrap();
 
     let parsed: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
@@ -193,12 +240,21 @@ fn sync_creates_mcp_servers_without_dropping_unrelated_keys() {
     assert_eq!(servers["test-stdio"]["env"]["ENV_KEY"], "env_val");
     assert!(servers["test-stdio"].get("transport").is_none());
 
-    assert_eq!(servers["test-http"]["url"], "https://example.com/mcp-endpoint");
+    assert_eq!(
+        servers["test-http"]["url"],
+        "https://example.com/mcp-endpoint"
+    );
     assert_eq!(servers["test-http"]["transport"], "streamable-http");
-    assert_eq!(servers["test-http"]["headers"]["Authorization"], "Bearer secret");
+    assert_eq!(
+        servers["test-http"]["headers"]["Authorization"],
+        "Bearer secret"
+    );
     assert_eq!(servers["test-http"]["enabled"], false);
 
-    assert_eq!(servers["test-sse"]["url"], "https://example.com/sse-endpoint");
+    assert_eq!(
+        servers["test-sse"]["url"],
+        "https://example.com/sse-endpoint"
+    );
     assert_eq!(servers["test-sse"]["transport"], "sse");
     assert_eq!(servers["test-sse"]["enabled"], true);
 }
@@ -214,7 +270,10 @@ fn repeated_sync_replaces_rather_than_duplicates() {
     sync_mcp_server_to_openclaw_config(&srv, &config_file).unwrap();
     let v1: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
     assert_eq!(v1["mcp"]["servers"].as_object().unwrap().len(), 1);
-    assert_eq!(v1["mcp"]["servers"]["repeat-server"]["args"], json!(["--v1"]));
+    assert_eq!(
+        v1["mcp"]["servers"]["repeat-server"]["args"],
+        json!(["--v1"])
+    );
 
     srv.command = Some("cmd2".into());
     srv.args = vec!["--v2".into()];
@@ -223,7 +282,10 @@ fn repeated_sync_replaces_rather_than_duplicates() {
     let v2: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
     assert_eq!(v2["mcp"]["servers"].as_object().unwrap().len(), 1);
     assert_eq!(v2["mcp"]["servers"]["repeat-server"]["command"], "cmd2");
-    assert_eq!(v2["mcp"]["servers"]["repeat-server"]["args"], json!(["--v2"]));
+    assert_eq!(
+        v2["mcp"]["servers"]["repeat-server"]["args"],
+        json!(["--v2"])
+    );
     assert_eq!(v2["mcp"]["servers"]["repeat-server"]["enabled"], true);
 }
 

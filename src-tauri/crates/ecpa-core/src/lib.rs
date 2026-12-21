@@ -930,6 +930,14 @@ const AGENT_CLIENT_SPECS: [(AgentClient, &str, &str, &[&str]); 16] = [
     (AgentClient::Omp, "omp", "Oh My Pi", &["omp"]),
 ];
 
+pub const ALL_AGENT_CLIENTS: [AgentClient; 16] = [
+    AgentClient::ClaudeCode, AgentClient::ClaudeDesktop, AgentClient::Codex, AgentClient::OpenCode,
+    AgentClient::OpenClaw, AgentClient::Hermes, AgentClient::DeepSeekHarness, AgentClient::ZCode,
+    AgentClient::WorkBuddy, AgentClient::StepCode, AgentClient::AntigravityCli,
+    AgentClient::CopilotCli, AgentClient::VscodeCopilot, AgentClient::KimiCode,
+    AgentClient::GrokBuild, AgentClient::Omp,
+];
+
 impl AgentClient {
     fn spec(self) -> &'static (AgentClient, &'static str, &'static str, &'static [&'static str]) {
         AGENT_CLIENT_SPECS.iter().find(|(c, ..)| *c == self).expect("all AgentClient variants listed")
