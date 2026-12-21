@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { useId, useRef } from 'react';
 import {
   Check,
   CircleAlert,
@@ -10,7 +10,7 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import { Dialog } from '../components/Dialog';
+import { Dialog, type DialogSize } from '../components/Dialog';
 import { Notice } from '../components/Notice';
 import { useI18n } from '../i18n';
 import type { MessageKey } from '../i18n/resources';
@@ -38,6 +38,8 @@ export type OAuthDialogState = {
 
 export function OAuthLoginDialog({
   provider,
+  subtitle,
+  size,
   state,
   canPickLocalBrowser,
   canSubmitCallback,
@@ -52,6 +54,8 @@ export function OAuthLoginDialog({
   onSubmitCallback,
 }: {
   provider: OAuthDialogProviderMeta;
+  subtitle?: string;
+  size?: DialogSize;
   state: OAuthDialogState;
   canPickLocalBrowser: boolean;
   canSubmitCallback: boolean;
@@ -68,17 +72,19 @@ export function OAuthLoginDialog({
   const { t } = useI18n();
   const privacy = usePrivacyMask();
   const id = useId();
+  const callbackInput = useRef<HTMLInputElement>(null);
   const isStarting = Boolean(state.refreshing) || (Boolean(state.polling) && !state.url);
   const isWaiting = Boolean(state.polling) && Boolean(state.url);
   const isSuccess = state.status === 'success';
   const isError = state.status === 'error';
-  const refreshDisabled = Boolean(state.refreshing) || browsersLoading;
+  const refreshDisabled = Boolean(state.refreshing || state.callbackSubmitting) || browsersLoading;
   const callbackPlaceholderKey: MessageKey =
     provider.id === 'xai' ? 'oauth.xaiCallbackPlaceholder' : 'oauth.callbackPlaceholder';
 
   return (
     <Dialog
       className="config-dialog plugin-oauth-dialog oauth-login-dialog"
+      size={size}
       labelledBy={`${id}-title`}
       onClose={onClose}
       dismissOnBackdrop
@@ -95,7 +101,7 @@ export function OAuthLoginDialog({
           </div>
           <div>
             <h2 id={`${id}-title`}>{provider.name}</h2>
-            <p>{t('oauth.title')}</p>
+            <p>{subtitle ?? t('oauth.title')}</p>
           </div>
         </div>
         <button
@@ -176,6 +182,8 @@ export function OAuthLoginDialog({
           <form
             onSubmit={(event) => {
               event.preventDefault();
+              if (state.callbackSubmitting || !state.callbackUrl?.trim()) return;
+              callbackInput.current?.focus();
               onSubmitCallback();
             }}
             noValidate
@@ -184,10 +192,11 @@ export function OAuthLoginDialog({
               <label htmlFor={`${id}-callback`}>{t('oauth.callbackLabel')}</label>
               <div className="oauth-callback-row">
                 <input
+                  ref={callbackInput}
                   id={`${id}-callback`}
                   type="url"
                   value={state.callbackUrl ?? ''}
-                  disabled={Boolean(state.callbackSubmitting)}
+                  readOnly={Boolean(state.callbackSubmitting)}
                   autoComplete="off"
                   spellCheck={false}
                   onChange={(event) => onCallbackChange(event.currentTarget.value)}

@@ -18,6 +18,7 @@ import {
 } from '../src/services/credentialSignIn';
 import {
   acknowledgePendingCredentialReauths,
+  cancelCredentialReauth,
   clearPendingCredentialReauthsForTests,
   createCredentialReauthBaseline,
   getCredentialReauthSnapshot,
@@ -519,9 +520,8 @@ describe('4-state re-authentication baseline reconciliation and session persiste
     });
     const openSpy = spyOn(oauth, 'openOAuthUrl').mockResolvedValue(undefined);
     const statusSpy = spyOn(oauth, 'getOAuthStatus').mockImplementation(async () => {
-      // While waiting in manual-only mode, openFailure exposes the copyable link.
-      expect(getCredentialReauthSnapshot().openFailure).toEqual({
-        name: 'claude-expired.json',
+      expect(getCredentialReauthSnapshot().session).toMatchObject({
+        file: target, provider: 'claude', state: 's1',
         url: 'https://example.test/oauth?state=s1',
       });
       return { status: 'ok', error: null };
@@ -548,6 +548,68 @@ describe('4-state re-authentication baseline reconciliation and session persiste
       timeoutSpy.mockRestore();
     }
   });
+
+  it('keeps the link and device code visible after automatic opening and discards cancelled polling results', async () => {
+    const file = expired();
+    const url = 'https://example.test/oauth?state=old';
+    const start = spyOn(oauth, 'startOAuthLogin').mockResolvedValue({ url, state: 'old', opened: true, userCode: ' ABCD ' });
+    const remove = spyOn(managementApi, 'delete').mockResolvedValue(null as never);
+    const timer = spyOn(window, 'setTimeout').mockImplementation(((fn: () => void) => { fn(); return 0; }) as never);
+    const poll = spyOn(oauth, 'getOAuthStatus').mockImplementation(async () => {
+      expect(getCredentialReauthSnapshot().session).toMatchObject({ url, userCode: 'ABCD' });
+      cancelCredentialReauth();
+      return { status: 'ok' };
+    });
+    try {
+      expect(await startCredentialReauth(file, [file])).toEqual({ status: 'cancelled' });
+      expect(poll).toHaveBeenCalledTimes(1);
+      expect(remove).toHaveBeenCalledTimes(1);
+      expect(remove).toHaveBeenCalledWith('/oauth/session', { query: { state: 'old' } });
+      expect(getCredentialReauthSnapshot().session).toBeNull();
+    } finally {
+      start.mockRestore();
+      remove.mockRestore();
+      timer.mockRestore();
+      poll.mockRestore();
+    }
+  });
+
+  for (const outcome of ['restart', 'cancel', 'delete-error'] as const) {
+    it(`waits for the previous OAuth session to close before starting another login (${outcome})`, async () => {
+      const file = expired();
+      const deletion = Promise.withResolvers<null>();
+      const start = spyOn(oauth, 'startOAuthLogin')
+        .mockResolvedValueOnce({ url: 'https://example.test/old', state: 'old', opened: true })
+        .mockResolvedValueOnce({ url: 'https://example.test/new', state: 'new', opened: true });
+      const remove = spyOn(managementApi, 'delete').mockReturnValue(deletion.promise as never);
+      const timer = spyOn(window, 'setTimeout').mockImplementation(((fn: () => void) => { fn(); return 0; }) as never);
+      const poll = spyOn(oauth, 'getOAuthStatus').mockImplementation(async ({ state }) => {
+        if (state === 'old') cancelCredentialReauth();
+        return { status: 'error', error: 'poll ended' };
+      });
+      try {
+        expect(await startCredentialReauth(file, [file])).toEqual({ status: 'cancelled' });
+        expect(remove).toHaveBeenCalledWith('/oauth/session', { query: { state: 'old' } });
+        const replacement = startCredentialReauth(file, [file]);
+        expect(getCredentialReauthSnapshot().session?.url).toBeUndefined();
+        expect(getCredentialReauthSnapshot().pending).toBe(file.name);
+        expect(start).toHaveBeenCalledTimes(1);
+        if (outcome === 'cancel') cancelCredentialReauth();
+        if (outcome === 'delete-error') deletion.reject(new Error('cancel failed'));
+        else deletion.resolve(null);
+        const result = await replacement;
+        expect(start).toHaveBeenCalledTimes(outcome === 'restart' ? 2 : 1);
+        if (outcome === 'cancel') expect(result).toEqual({ status: 'cancelled' });
+        else expect(result).toEqual({ status: 'error', error: outcome === 'restart' ? 'poll ended' : 'cancel failed' });
+        expect(getCredentialReauthSnapshot().session).toBeNull();
+      } finally {
+        start.mockRestore();
+        remove.mockRestore();
+        timer.mockRestore();
+        poll.mockRestore();
+      }
+    });
+  }
 
   it('does NOT delete the old expired file when re-auth logs in as a different account', async () => {
     const target = expired({ name: 'claude-expired.json', email: 'alice@example.com', account_id: 'acct-alice' });
