@@ -152,6 +152,28 @@ fn extract_name_and_desc(dir_name: &str, body: &str) -> (String, String) {
     )
 }
 
+pub(crate) fn should_skip_skill_tree_dir(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            ".git"
+                | "__pycache__"
+                | "_queue"
+                | "_quarantine"
+                | "node_modules"
+                | ".venv"
+                | "venv"
+                | ".mypy_cache"
+                | ".pytest_cache"
+                | ".ruff_cache"
+                | ".cache"
+                | ".next"
+                | "dist"
+                | "target"
+        )
+    )
+}
+
 fn count_skill_files(dir: &Path, depth: usize) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -164,7 +186,11 @@ fn count_skill_files(dir: &Path, depth: usize) -> usize {
         })
         .map(|(e, ft)| {
             if ft.is_dir() && !ft.is_symlink() && depth < MAX_SCAN_DEPTH {
-                count_skill_files(&e.path(), depth + 1)
+                if should_skip_skill_tree_dir(&e.file_name()) {
+                    0
+                } else {
+                    count_skill_files(&e.path(), depth + 1)
+                }
             } else if ft.is_file() && !(depth == 0 && e.file_name() == "SKILL.md") {
                 1
             } else {
@@ -203,7 +229,9 @@ fn walk_skill_root(
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() && !ft.is_symlink() {
-            subdirs.push(entry.path());
+            if !should_skip_skill_tree_dir(&entry.file_name()) {
+                subdirs.push(entry.path());
+            }
         } else if entry.file_name() == "SKILL.md"
             && (ft.is_file() || (ft.is_symlink() && entry.path().is_file()))
         {
@@ -342,8 +370,14 @@ fn collect_skill_tree_hashes(
             .to_string_lossy()
             .replace('\\', "/");
         if file_type.is_dir() && !file_type.is_symlink() {
+            if should_skip_skill_tree_dir(&name) {
+                continue;
+            }
             collect_skill_tree_hashes(&path, root, files, depth + 1)?;
         } else if file_type.is_symlink() && path.is_dir() {
+            if should_skip_skill_tree_dir(&name) {
+                continue;
+            }
             files.push((
                 relative,
                 sha256_bytes(&fs::read_link(&path)?.to_string_lossy().as_bytes()),
@@ -355,15 +389,44 @@ fn collect_skill_tree_hashes(
     Ok(())
 }
 
-pub(crate) fn skill_tree_hash(path: &str) -> Option<String> {
+fn skill_tree_cache_key(dir: &Path) -> String {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let raw = canon.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn invalidate_skill_hash_cache(cache: &mut HashMap<String, String>, dir: &Path) {
+    cache.remove(&skill_tree_cache_key(dir));
+}
+
+pub(crate) fn skill_tree_hash_cached(
+    path: &str,
+    cache: &mut HashMap<String, String>,
+) -> Option<String> {
     let file = Path::new(path);
     if file.file_name()?.to_str()? != "SKILL.md" {
         return None;
     }
     let dir = file.parent()?;
+    let key = skill_tree_cache_key(dir);
+    if let Some(cached) = cache.get(&key) {
+        return Some(cached.clone());
+    }
     let mut files = Vec::new();
     collect_skill_tree_hashes(dir, dir, &mut files, 0).ok()?;
-    Some(sha256_bytes(&serde_json::to_vec(&files).ok()?))
+    let hash = sha256_bytes(&serde_json::to_vec(&files).ok()?);
+    cache.insert(key, hash.clone());
+    Some(hash)
+}
+
+pub(crate) fn skill_tree_hash(path: &str) -> Option<String> {
+    let mut cache = HashMap::new();
+    skill_tree_hash_cached(path, &mut cache)
 }
 
 fn find_matching_root(
@@ -475,9 +538,9 @@ pub(crate) fn list_skills() -> Result<Vec<SkillEntry>, String> {
         if let Some(clients) = client_targets.get(&entry.path) {
             entry.clients = clients.clone();
         }
-        let hash = skill_tree_hash(&entry.path)
-            .or_else(|| skill_content_hash(&entry.path))
-            .unwrap_or_else(|| entry.id.clone());
+        // 列表页仅使用轻量的 SKILL.md 哈希去重，避免遍历大型脚本/动态目录导致 RPC 卡顿；
+        // 三方双向同步与防覆盖保护仍使用忽略无关重目录后的 skill_tree_hash_cached。
+        let hash = skill_content_hash(&entry.path).unwrap_or_else(|| entry.id.clone());
         if let Some(&index) = by_hash.get(&hash) {
             let existing = &mut merged[index];
             existing.file_count = existing.file_count.max(entry.file_count);

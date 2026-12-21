@@ -1,5 +1,6 @@
 use crate::agent_skills::{
-    load_skill_client_targets, load_skill_states, scan_root, skill_content_hash, skill_tree_hash,
+    invalidate_skill_hash_cache, load_skill_client_targets, load_skill_states, scan_root,
+    should_skip_skill_tree_dir, skill_content_hash, skill_tree_hash_cached,
     sync_skill_enabled_to_openclaw_at_path, write_skill_client_targets, write_skill_states,
 };
 use crate::mcp_servers::{
@@ -575,13 +576,28 @@ fn normalize_transport(value: Option<&str>) -> String {
 
 fn mcp_server_from_value(client: &str, name: &str, value: &Value) -> Option<McpServer> {
     let object = value.as_object()?;
-    let transport = normalize_transport(
-        object
-            .get("type")
-            .or_else(|| object.get("transport"))
-            .and_then(Value::as_str),
-    );
+    let explicit_transport = object
+        .get("type")
+        .or_else(|| object.get("transport"))
+        .and_then(Value::as_str);
     let raw_command = object.get("command");
+    let has_command = match raw_command {
+        Some(Value::Array(parts)) => parts
+            .first()
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty()),
+        Some(Value::String(command)) => !command.trim().is_empty(),
+        _ => false,
+    };
+    let has_url = object
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(|url| !url.trim().is_empty());
+    let transport = match explicit_transport {
+        Some(raw) => normalize_transport(Some(raw)),
+        None if !has_command && has_url => "http".to_string(),
+        None => "stdio".to_string(),
+    };
     let (command, args) = match raw_command {
         Some(Value::Array(parts)) => (
             parts.first().and_then(Value::as_str).map(str::to_string),
@@ -680,6 +696,7 @@ fn parse_mcp_file(client: &str, path: &Path) -> Result<Vec<McpServer>, String> {
         read_json_value(path)?
     };
     let servers = match client {
+        "codex" => root.get("mcp_servers"),
         "opencode" => root.get("mcp"),
         "openclaw" | "zcode" => root.get("mcp").and_then(|value| value.get("servers")),
         _ => root.get("mcpServers"),
@@ -693,7 +710,9 @@ fn parse_mcp_file(client: &str, path: &Path) -> Result<Vec<McpServer>, String> {
         .collect())
 }
 
-pub(crate) fn detect_agent_tools() -> Result<AgentToolDetection, String> {
+pub(crate) fn detect_agent_tools_with_cache(
+    hash_cache: &mut HashMap<String, String>,
+) -> Result<AgentToolDetection, String> {
     let clients = detect_agent_tool_clients()?;
     let mut mcp_servers = Vec::new();
     let mut skills = Vec::new();
@@ -732,8 +751,8 @@ pub(crate) fn detect_agent_tools() -> Result<AgentToolDetection, String> {
                 let mut entries = Vec::new();
                 scan_root(&canonical, "project", &mut entries, 500);
                 for entry in entries {
-                    let Some(hash) =
-                        skill_tree_hash(&entry.path).or_else(|| skill_content_hash(&entry.path))
+                    let Some(hash) = skill_tree_hash_cached(&entry.path, hash_cache)
+                        .or_else(|| skill_content_hash(&entry.path))
                     else {
                         continue;
                     };
@@ -770,6 +789,11 @@ pub(crate) fn detect_agent_tools() -> Result<AgentToolDetection, String> {
         skills,
         errors,
     })
+}
+
+pub(crate) fn detect_agent_tools() -> Result<AgentToolDetection, String> {
+    let mut hash_cache = HashMap::new();
+    detect_agent_tools_with_cache(&mut hash_cache)
 }
 
 fn read_mcp_server_from_client_at_home(
@@ -897,6 +921,46 @@ fn mcp_client_state(
         .unwrap_or_else(|| ABSENT_HASH.to_string());
     let enabled = found.as_ref().map(|server| server.enabled).unwrap_or(false);
     Ok((found, hash, enabled))
+}
+
+fn mcp_client_state_cached(
+    home: &Path,
+    client: &str,
+    name: &str,
+    cache: &mut HashMap<String, Result<Vec<McpServer>, String>>,
+    reported_errors: &mut HashSet<String>,
+    errors: &mut Vec<String>,
+) -> Option<(Option<McpServer>, String, bool)> {
+    if !cache.contains_key(client) {
+        let parsed = client_config_path(home, client).and_then(|path| {
+            if !path.is_file() {
+                Ok(Vec::new())
+            } else {
+                parse_mcp_file(client, &path)
+            }
+        });
+        cache.insert(client.to_string(), parsed);
+    }
+    match cache.get(client)? {
+        Ok(servers) => {
+            let found = servers
+                .iter()
+                .find(|server| server.name.eq_ignore_ascii_case(name))
+                .cloned();
+            let hash = found
+                .as_ref()
+                .map(mcp_key)
+                .unwrap_or_else(|| ABSENT_HASH.to_string());
+            let enabled = found.as_ref().map(|server| server.enabled).unwrap_or(false);
+            Some((found, hash, enabled))
+        }
+        Err(error) => {
+            if reported_errors.insert(client.to_string()) {
+                errors.push(format!("{client}: {error}"));
+            }
+            None
+        }
+    }
 }
 
 fn record_mcp_snapshot(
@@ -1352,6 +1416,8 @@ fn sync_mcp_servers_at_home(
         .map(|client| client.id.as_str())
         .collect();
     let mut managed_keys: HashSet<(String, String)> = HashSet::new();
+    let mut mcp_cache: HashMap<String, Result<Vec<McpServer>, String>> = HashMap::new();
+    let mut reported_mcp_errors: HashSet<String> = HashSet::new();
 
     for server in servers.iter_mut() {
         let client_entries: Vec<(String, bool)> = server
@@ -1366,16 +1432,16 @@ fn sync_mcp_servers_at_home(
             if !detected_ids.contains(client.as_str()) || failed_mcp_clients.contains(&client) {
                 continue;
             }
-            let (agent_server, agent_hash, agent_enabled) =
-                match mcp_client_state(home, &client, &server.name) {
-                    Ok(state) => state,
-                    Err(error) => {
-                        result
-                            .errors
-                            .push(format!("{client} ({}): {error}", server.name));
-                        continue;
-                    }
-                };
+            let Some((agent_server, agent_hash, agent_enabled)) = mcp_client_state_cached(
+                home,
+                &client,
+                &server.name,
+                &mut mcp_cache,
+                &mut reported_mcp_errors,
+                &mut result.errors,
+            ) else {
+                continue;
+            };
             let center_enabled = server.enabled && client_enabled;
             let snapshot = sync_state
                 .mcp
@@ -1489,6 +1555,7 @@ fn sync_mcp_servers_at_home(
                             effective,
                         ) {
                             Ok(()) => {
+                                mcp_cache.remove(&item.client);
                                 record_mcp_snapshot(
                                     sync_state,
                                     &server.id,
@@ -1563,6 +1630,7 @@ fn sync_mcp_servers_at_home(
                             effective,
                         ) {
                             Ok(()) => {
+                                mcp_cache.remove(&item.client);
                                 record_mcp_snapshot(
                                     sync_state,
                                     &server.id,
@@ -1680,6 +1748,8 @@ fn inspect_skill_target_at_home(
     home: &Path,
     source_canonical: &Path,
     client: &str,
+    known_center_hash: Option<&str>,
+    hash_cache: &mut HashMap<String, String>,
 ) -> Result<SkillTargetInfo, String> {
     let source_dir = source_canonical
         .parent()
@@ -1700,11 +1770,13 @@ fn inspect_skill_target_at_home(
     let exists = target_dir.exists();
     let is_managed = target_dir.join(".ecpa-managed").is_file();
     let agent_hash = if is_in_place {
-        skill_tree_hash(&source_canonical.to_string_lossy())
+        known_center_hash
+            .map(str::to_string)
+            .or_else(|| skill_tree_hash_cached(&source_canonical.to_string_lossy(), hash_cache))
             .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
             .unwrap_or_else(|| ABSENT_HASH.to_string())
     } else if target_skill_file.is_file() {
-        skill_tree_hash(&target_skill_file.to_string_lossy())
+        skill_tree_hash_cached(&target_skill_file.to_string_lossy(), hash_cache)
             .or_else(|| skill_content_hash(&target_skill_file.to_string_lossy()))
             .unwrap_or_else(|| ABSENT_HASH.to_string())
     } else {
@@ -1779,10 +1851,17 @@ fn preflight_skill_client_sync_at_home(
             "Skill synchronization is not supported for {client}"
         ));
     }
-    let center_hash = skill_tree_hash(&source_canonical.to_string_lossy())
+    let mut hash_cache = HashMap::new();
+    let center_hash = skill_tree_hash_cached(&source_canonical.to_string_lossy(), &mut hash_cache)
         .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
         .ok_or_else(|| format!("Failed to hash skill {}", source_canonical.display()))?;
-    let info = inspect_skill_target_at_home(home, source_canonical, client)?;
+    let info = inspect_skill_target_at_home(
+        home,
+        source_canonical,
+        client,
+        Some(&center_hash),
+        &mut hash_cache,
+    )?;
     let snapshot = find_skill_snapshot(sync_state, source_canonical, client);
 
     if info.is_in_place {
@@ -1883,7 +1962,8 @@ fn apply_skill_client_sync_at_home(
         .and_then(|name| name.to_str())
         .unwrap_or("skill");
     let skill_id = crate::slugify(dir_name);
-    let info = inspect_skill_target_at_home(home, source_canonical, client)?;
+    let mut hash_cache = HashMap::new();
+    let info = inspect_skill_target_at_home(home, source_canonical, client, None, &mut hash_cache)?;
 
     if info.is_in_place {
         if client == "codex" {
@@ -1913,9 +1993,10 @@ fn apply_skill_client_sync_at_home(
         }
         if target_enabled {
             if info.exists && !info.is_managed {
-                let center_hash = skill_tree_hash(&source_canonical.to_string_lossy())
-                    .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
-                    .unwrap_or_default();
+                let center_hash =
+                    skill_tree_hash_cached(&source_canonical.to_string_lossy(), &mut hash_cache)
+                        .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
+                        .unwrap_or_default();
                 if info.agent_hash != center_hash {
                     return Err(format!(
                         "Target skill already exists and is not managed by ECPA: {}",
@@ -1924,12 +2005,14 @@ fn apply_skill_client_sync_at_home(
                 }
             } else {
                 replace_dir_safely(source_dir, &info.target_dir, true)?;
+                invalidate_skill_hash_cache(&mut hash_cache, &info.target_dir);
             }
         } else if info.exists {
             if info.is_managed {
                 fs::remove_dir_all(&info.target_dir).map_err(|error| {
                     format!("Failed to disable {}: {error}", info.target_dir.display())
                 })?;
+                invalidate_skill_hash_cache(&mut hash_cache, &info.target_dir);
             } else {
                 return Err(format!(
                     "Target skill already exists and is not managed by ECPA: {}",
@@ -1953,10 +2036,16 @@ fn apply_skill_client_sync_at_home(
         }
     }
 
-    let center_hash = skill_tree_hash(&source_canonical.to_string_lossy())
+    let center_hash = skill_tree_hash_cached(&source_canonical.to_string_lossy(), &mut hash_cache)
         .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
         .ok_or_else(|| format!("Failed to hash skill {}", source_canonical.display()))?;
-    let updated_info = inspect_skill_target_at_home(home, source_canonical, client)?;
+    let updated_info = inspect_skill_target_at_home(
+        home,
+        source_canonical,
+        client,
+        Some(&center_hash),
+        &mut hash_cache,
+    )?;
     record_skill_snapshot(
         sync_state,
         source_canonical,
@@ -2022,9 +2111,17 @@ fn resolve_skill_conflict_at_home(
             )?;
         }
         "agent" => {
-            let info = inspect_skill_target_at_home(home, source_canonical, client)?;
+            let mut hash_cache = HashMap::new();
+            let info = inspect_skill_target_at_home(
+                home,
+                source_canonical,
+                client,
+                None,
+                &mut hash_cache,
+            )?;
             if !info.is_in_place && info.exists {
                 replace_dir_safely(&info.target_dir, source_dir, false)?;
+                invalidate_skill_hash_cache(&mut hash_cache, source_dir);
                 set_client_enabled_preserving_others(
                     &mut global_enabled,
                     &mut clients,
@@ -2041,10 +2138,19 @@ fn resolve_skill_conflict_at_home(
                     info.agent_enabled,
                 );
             }
-            let center_hash = skill_tree_hash(&source_canonical.to_string_lossy())
-                .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
-                .ok_or_else(|| format!("Failed to hash skill {}", source_canonical.display()))?;
-            let updated_info = inspect_skill_target_at_home(home, source_canonical, client)?;
+            let center_hash =
+                skill_tree_hash_cached(&source_canonical.to_string_lossy(), &mut hash_cache)
+                    .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
+                    .ok_or_else(|| {
+                        format!("Failed to hash skill {}", source_canonical.display())
+                    })?;
+            let updated_info = inspect_skill_target_at_home(
+                home,
+                source_canonical,
+                client,
+                Some(&center_hash),
+                &mut hash_cache,
+            )?;
             let effective = global_enabled && clients.get(client).copied().unwrap_or(false);
             record_skill_snapshot(
                 sync_state,
@@ -2104,6 +2210,7 @@ fn sync_skills_at_home(
     skill_states: &mut BTreeMap<String, bool>,
     skill_targets: &mut BTreeMap<String, BTreeMap<String, bool>>,
     sync_state: &mut AgentToolSyncState,
+    hash_cache: &mut HashMap<String, String>,
     result: &mut AgentToolImportResult,
     dry_run: bool,
 ) {
@@ -2113,6 +2220,7 @@ fn sync_skills_at_home(
         .map(|client| client.id.as_str())
         .collect();
     let mut managed_paths: HashSet<String> = HashSet::new();
+    let mut center_hashes: HashMap<String, String> = HashMap::new();
     let mut existing_center_keys: Vec<String> = skill_targets.keys().cloned().collect();
     existing_center_keys.sort();
 
@@ -2136,12 +2244,14 @@ fn sync_skills_at_home(
         };
         managed_paths.insert(norm_source);
 
-        let center_hash = match skill_tree_hash(&source_canonical.to_string_lossy())
-            .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
-        {
-            Some(hash) => hash,
-            None => continue,
-        };
+        let center_hash =
+            match skill_tree_hash_cached(&source_canonical.to_string_lossy(), hash_cache)
+                .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
+            {
+                Some(hash) => hash,
+                None => continue,
+            };
+        center_hashes.insert(source_key.clone(), center_hash.clone());
         let skill_name = source_canonical
             .parent()
             .and_then(|dir| dir.file_name())
@@ -2163,7 +2273,13 @@ fn sync_skills_at_home(
             if !detected_ids.contains(client.as_str()) {
                 continue;
             }
-            let info = match inspect_skill_target_at_home(home, &source_canonical, &client) {
+            let info = match inspect_skill_target_at_home(
+                home,
+                &source_canonical,
+                &client,
+                Some(&center_hash),
+                hash_cache,
+            ) {
                 Ok(info) => info,
                 Err(error) => {
                     result
@@ -2246,7 +2362,10 @@ fn sync_skills_at_home(
             }) {
                 if let Some(source_dir) = source_canonical.parent() {
                     match replace_dir_safely(&source_copy.info.target_dir, source_dir, false) {
-                        Ok(()) => imported_content = true,
+                        Ok(()) => {
+                            invalidate_skill_hash_cache(hash_cache, source_dir);
+                            imported_content = true;
+                        }
                         Err(error) => {
                             result
                                 .errors
@@ -2256,9 +2375,15 @@ fn sync_skills_at_home(
                 }
             }
         }
-        let updated_center_hash = skill_tree_hash(&source_canonical.to_string_lossy())
-            .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
-            .unwrap_or(center_hash.clone());
+        let updated_center_hash = if imported_content {
+            let refreshed = skill_tree_hash_cached(&source_canonical.to_string_lossy(), hash_cache)
+                .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
+                .unwrap_or_else(|| center_hash.clone());
+            center_hashes.insert(source_key.clone(), refreshed.clone());
+            refreshed
+        } else {
+            center_hash.clone()
+        };
 
         for item in pending {
             let is_content_import = item.action == SyncAction::ImportToCenter
@@ -2302,6 +2427,7 @@ fn sync_skills_at_home(
                             false,
                         ) {
                             Ok(()) => {
+                                invalidate_skill_hash_cache(hash_cache, &item.info.target_dir);
                                 result.pushed += 1;
                                 result.updated += 1;
                             }
@@ -2315,9 +2441,13 @@ fn sync_skills_at_home(
                 }
                 SyncAction::None if imported_content && item.info.is_in_place => {
                     if !dry_run {
-                        if let Ok(updated_info) =
-                            inspect_skill_target_at_home(home, &source_canonical, &item.client)
-                        {
+                        if let Ok(updated_info) = inspect_skill_target_at_home(
+                            home,
+                            &source_canonical,
+                            &item.client,
+                            Some(&updated_center_hash),
+                            hash_cache,
+                        ) {
                             record_skill_snapshot(
                                 sync_state,
                                 &source_canonical,
@@ -2354,9 +2484,13 @@ fn sync_skills_at_home(
                                 item.info.agent_enabled,
                             );
                         }
-                        if let Ok(updated_info) =
-                            inspect_skill_target_at_home(home, &source_canonical, &item.client)
-                        {
+                        if let Ok(updated_info) = inspect_skill_target_at_home(
+                            home,
+                            &source_canonical,
+                            &item.client,
+                            Some(&updated_center_hash),
+                            hash_cache,
+                        ) {
                             let effective = global_enabled
                                 && clients.get(&item.client).copied().unwrap_or(false);
                             record_skill_snapshot(
@@ -2385,6 +2519,7 @@ fn sync_skills_at_home(
                             false,
                         ) {
                             Ok(()) => {
+                                invalidate_skill_hash_cache(hash_cache, &item.info.target_dir);
                                 result.pushed += 1;
                                 result.updated += 1;
                             }
@@ -2433,7 +2568,12 @@ fn sync_skills_at_home(
 
     let mut hash_to_center_key: HashMap<String, String> = HashMap::new();
     for source_key in skill_targets.keys() {
-        if let Some(hash) = skill_tree_hash(source_key).or_else(|| skill_content_hash(source_key)) {
+        let hash = center_hashes
+            .get(source_key)
+            .cloned()
+            .or_else(|| skill_tree_hash_cached(source_key, hash_cache))
+            .or_else(|| skill_content_hash(source_key));
+        if let Some(hash) = hash {
             hash_to_center_key
                 .entry(hash)
                 .or_insert_with(|| source_key.clone());
@@ -2471,7 +2611,13 @@ fn sync_skills_at_home(
                 skill.enabled,
             );
             skill_states.insert(state_key, global_enabled);
-            if let Ok(info) = inspect_skill_target_at_home(home, &center_canonical, &skill.client) {
+            if let Ok(info) = inspect_skill_target_at_home(
+                home,
+                &center_canonical,
+                &skill.client,
+                Some(&skill.hash),
+                hash_cache,
+            ) {
                 let effective = global_enabled && skill.enabled;
                 record_skill_snapshot(
                     sync_state,
@@ -2489,7 +2635,8 @@ fn sync_skills_at_home(
 
 pub(crate) fn auto_import_agent_tools() -> Result<AgentToolImportResult, String> {
     let home = home_directory().ok_or("Failed to resolve home directory")?;
-    let detection = detect_agent_tools()?;
+    let mut hash_cache = HashMap::new();
+    let detection = detect_agent_tools_with_cache(&mut hash_cache)?;
     let failed_mcp_clients: HashSet<String> = detection
         .errors
         .iter()
@@ -2539,6 +2686,7 @@ pub(crate) fn auto_import_agent_tools() -> Result<AgentToolImportResult, String>
         &mut skill_states,
         &mut skill_targets,
         &mut sync_state,
+        &mut hash_cache,
         &mut result,
         false,
     );
@@ -2550,35 +2698,21 @@ pub(crate) fn auto_import_agent_tools() -> Result<AgentToolImportResult, String>
 
 pub(crate) fn get_agent_tool_sync_conflicts() -> Result<Vec<AgentToolSyncConflict>, String> {
     let home = home_directory().ok_or("Failed to resolve home directory")?;
-    let detection = detect_agent_tools()?;
-    let failed_mcp_clients: HashSet<String> = detection
-        .errors
-        .iter()
-        .filter_map(|error| {
-            let lower = error.to_ascii_lowercase();
-            detection
-                .clients
-                .iter()
-                .find(|client| {
-                    client.config_paths.iter().any(|path| {
-                        let path_lower = path.to_ascii_lowercase();
-                        lower.starts_with(&path_lower)
-                    })
-                })
-                .map(|client| client.id.clone())
-        })
-        .collect();
+    // 只读冲突检测仅核查已纳管条目，不再触发全盘未纳管 Skill 扫描与重哈希。
+    let clients = detect_agent_tool_clients()?;
     let servers_path = core_base_dir()?.join("mcp-servers.json");
     let mut servers = read_servers_from_path(&servers_path)?;
     let mut skill_states = load_skill_states().unwrap_or_default();
     let mut skill_targets = load_skill_client_targets().unwrap_or_default();
     let mut sync_state = load_agent_tool_sync_state().unwrap_or_default();
+    let mut hash_cache = HashMap::new();
+    let empty_failed = HashSet::new();
     let mut result = AgentToolImportResult::default();
     sync_mcp_servers_at_home(
         &home,
-        &detection.clients,
+        &clients,
         Vec::new(),
-        &failed_mcp_clients,
+        &empty_failed,
         &mut servers,
         &mut sync_state,
         &mut result,
@@ -2586,11 +2720,12 @@ pub(crate) fn get_agent_tool_sync_conflicts() -> Result<Vec<AgentToolSyncConflic
     );
     sync_skills_at_home(
         &home,
-        &detection.clients,
+        &clients,
         Vec::new(),
         &mut skill_states,
         &mut skill_targets,
         &mut sync_state,
+        &mut hash_cache,
         &mut result,
         true,
     );
@@ -2856,6 +2991,9 @@ fn copy_dir_filtered(source: &Path, target: &Path) -> Result<(), String> {
         let file_type = entry.file_type().map_err(|error| error.to_string())?;
         let destination = target.join(&name);
         if file_type.is_dir() && !file_type.is_symlink() {
+            if should_skip_skill_tree_dir(&name) {
+                continue;
+            }
             copy_dir_filtered(&entry.path(), &destination)?;
         } else if file_type.is_file() || file_type.is_symlink() {
             fs::copy(entry.path(), destination)
@@ -2863,6 +3001,29 @@ fn copy_dir_filtered(source: &Path, target: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn restore_skipped_skill_dirs(backup_dir: &Path, target_dir: &Path) {
+    let Ok(entries) = fs::read_dir(backup_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let dst = target_dir.join(&name);
+        if should_skip_skill_tree_dir(&name) {
+            if !dst.exists() {
+                let _ = fs::rename(entry.path(), &dst);
+            }
+        } else if dst.is_dir() {
+            restore_skipped_skill_dirs(&entry.path(), &dst);
+        }
+    }
 }
 
 fn unique_sibling_dir(parent: &Path, prefix: &str) -> PathBuf {
@@ -2908,6 +3069,9 @@ fn replace_dir_safely(source: &Path, target: &Path, mark_managed: bool) -> Resul
             let _ = fs::rename(&backup_dir, target);
             let _ = fs::remove_dir_all(&tmp_dir);
             return Err(format!("Failed to replace {}: {error}", target.display()));
+        }
+        if !mark_managed {
+            restore_skipped_skill_dirs(&backup_dir, target);
         }
         let _ = fs::remove_dir_all(&backup_dir);
     } else if let Err(error) = fs::rename(&tmp_dir, target) {
@@ -3310,5 +3474,80 @@ mod tests {
         assert_eq!(fs::read_to_string(dst.join("SKILL.md")).unwrap(), "new");
         assert!(!dst.join("obsolete.txt").exists());
         assert!(!dst.join(".ecpa-managed").exists());
+    }
+
+    #[test]
+    fn codex_mcp_servers_and_implicit_http_are_parsed() {
+        let dir = TempDir::new("codex-mcp-parse");
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+[mcp_servers.alpha]
+command = "npx"
+args = ["-y", "alpha"]
+enabled = false
+
+[mcp_servers.beta]
+url = "http://127.0.0.1:8377/mcp"
+http_headers = { Authorization = "Bearer test" }
+"#,
+        )
+        .unwrap();
+
+        let servers = parse_mcp_file("codex", &path).unwrap();
+        assert_eq!(servers.len(), 2);
+        let alpha = servers.iter().find(|s| s.name == "alpha").unwrap();
+        assert_eq!(alpha.transport, "stdio");
+        assert!(!alpha.enabled);
+        assert_eq!(alpha.clients.get("codex"), Some(&false));
+
+        let beta = servers.iter().find(|s| s.name == "beta").unwrap();
+        assert_eq!(beta.transport, "http");
+        assert_eq!(beta.url.as_deref(), Some("http://127.0.0.1:8377/mcp"));
+        assert!(beta.enabled);
+        assert_eq!(
+            beta.headers.get("Authorization").map(String::as_str),
+            Some("Bearer test")
+        );
+    }
+
+    #[test]
+    fn skill_tree_hash_skips_heavy_dirs_and_preserves_them_on_center_replace() {
+        let dir = TempDir::new("skill-skip-heavy");
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(src.join("scripts/_queue")).unwrap();
+        fs::create_dir_all(src.join("scripts/__pycache__")).unwrap();
+        fs::create_dir_all(dst.join("scripts/_queue")).unwrap();
+        fs::write(src.join("SKILL.md"), "# Demo v2\n").unwrap();
+        fs::write(src.join("scripts/main.py"), "print(1)\n").unwrap();
+        fs::write(src.join("scripts/_queue/job1.json"), "{}").unwrap();
+        fs::write(src.join("scripts/__pycache__/main.pyc"), "bin").unwrap();
+        fs::write(dst.join("SKILL.md"), "# Demo v1\n").unwrap();
+        fs::write(dst.join("scripts/_queue/keep.json"), "{\"keep\":true}").unwrap();
+
+        let mut cache = HashMap::new();
+        let src_skill = src.join("SKILL.md");
+        let h1 = skill_tree_hash_cached(&src_skill.to_string_lossy(), &mut cache).unwrap();
+        fs::write(src.join("scripts/_queue/job2.json"), "{}").unwrap();
+        invalidate_skill_hash_cache(&mut cache, &src);
+        let h2 = skill_tree_hash_cached(&src_skill.to_string_lossy(), &mut cache).unwrap();
+        assert_eq!(h1, h2);
+
+        fs::write(src.join("scripts/main.py"), "print(2)\n").unwrap();
+        invalidate_skill_hash_cache(&mut cache, &src);
+        let h3 = skill_tree_hash_cached(&src_skill.to_string_lossy(), &mut cache).unwrap();
+        assert_ne!(h1, h3);
+
+        replace_dir_safely(&src, &dst, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(dst.join("SKILL.md")).unwrap(),
+            "# Demo v2\n"
+        );
+        assert!(dst.join("scripts/main.py").is_file());
+        assert!(!dst.join("scripts/__pycache__").exists());
+        assert!(dst.join("scripts/_queue/keep.json").is_file());
+        assert!(!dst.join("scripts/_queue/job1.json").exists());
     }
 }

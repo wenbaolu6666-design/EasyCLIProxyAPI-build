@@ -702,9 +702,10 @@ export function McpSkillsPage() {
   const [agentClients, setAgentClients] = useState<AgentToolClient[]>([]);
   const [syncConflicts, setSyncConflicts] = useState<AgentToolSyncConflict[]>([]);
   const [importingAgentTools, setImportingAgentTools] = useState(false);
-  const [loadState, setLoadState] = useState<{ loading: boolean; serversError: LoadError | null; skillsError: LoadError | null }>({
-    loading: true, serversError: null, skillsError: null,
-  });
+  const [loadState, setLoadState] = useState<{
+    serversLoading: boolean; skillsLoading: boolean; serversError: LoadError | null; skillsError: LoadError | null;
+  }>({ serversLoading: true, skillsLoading: true, serversError: null, skillsError: null });
+  const loadSeqRef = useRef(0);
   const [actionNotice, setActionNotice] = useState<{ tone: NoticeLevel; message: string } | null>(null);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [exportCopied, copyExport] = useTransientCopy(2500);
@@ -725,34 +726,45 @@ export function McpSkillsPage() {
   const notify: NotifyFn = useCallback((tone, message) => setActionNotice({ tone, message }), []);
 
   const loadData = useCallback(async () => {
-    setLoadState({ loading: true, serversError: null, skillsError: null });
-    const [serversRes, skillsRes, clientsRes, conflictsRes] = await Promise.allSettled([
-      listMcpServers(), listSkills(), listAgentToolClients(), getAgentToolSyncConflicts(),
-    ]);
-    let serversError: LoadError | null = null;
-    let skillsError: LoadError | null = null;
-    if (serversRes.status === 'fulfilled') {
-      const list = Array.isArray(serversRes.value) ? serversRes.value : [];
+    const seq = ++loadSeqRef.current;
+    setLoadState({ serversLoading: true, skillsLoading: true, serversError: null, skillsError: null });
+    const serversTask = listMcpServers().then((value) => {
+      if (seq !== loadSeqRef.current) return;
+      const list = Array.isArray(value) ? value : [];
       setServers(list);
       if (list.length > 0) setSelectedServerId((prev) => prev ?? list[0].id);
-    } else {
-      const missing = isBackendMissingError(serversRes.reason);
-      serversError = { tone: missing ? 'warn' : 'error', message: missing ? t('backendNotReady') : `${t('loadFailed')}: ${errorMessage(serversRes.reason)}` };
+      setLoadState((prev) => ({ ...prev, serversLoading: false, serversError: null }));
+    }).catch((reason: unknown) => {
+      if (seq !== loadSeqRef.current) return;
+      const missing = isBackendMissingError(reason);
+      const serversError: LoadError = {
+        tone: missing ? 'warn' : 'error',
+        message: missing ? t('backendNotReady') : `${t('loadFailed')}: ${errorMessage(reason)}`,
+      };
       setServers([]);
-    }
-    if (skillsRes.status === 'fulfilled') {
-      setSkills(Array.isArray(skillsRes.value) ? skillsRes.value : []);
-    } else {
-      if (!isBackendMissingError(skillsRes.reason)) skillsError = { tone: 'error', message: `${t('loadFailed')}: ${errorMessage(skillsRes.reason)}` };
+      setLoadState((prev) => ({ ...prev, serversLoading: false, serversError }));
+    });
+    const skillsTask = listSkills().then((value) => {
+      if (seq !== loadSeqRef.current) return;
+      setSkills(Array.isArray(value) ? value : []);
+      setLoadState((prev) => ({ ...prev, skillsLoading: false, skillsError: null }));
+    }).catch((reason: unknown) => {
+      if (seq !== loadSeqRef.current) return;
+      const skillsError = !isBackendMissingError(reason)
+        ? { tone: 'error' as const, message: `${t('loadFailed')}: ${errorMessage(reason)}` }
+        : null;
       setSkills([]);
-    }
-    if (clientsRes.status === 'fulfilled') {
-      setAgentClients(Array.isArray(clientsRes.value) ? clientsRes.value : []);
-    }
-    if (conflictsRes.status === 'fulfilled') {
-      setSyncConflicts(Array.isArray(conflictsRes.value) ? conflictsRes.value : []);
-    }
-    setLoadState({ loading: false, serversError, skillsError });
+      setLoadState((prev) => ({ ...prev, skillsLoading: false, skillsError }));
+    });
+    const clientsTask = listAgentToolClients().then((value) => {
+      if (seq !== loadSeqRef.current) return;
+      setAgentClients(Array.isArray(value) ? value : []);
+    }).catch(() => undefined);
+    const conflictsTask = getAgentToolSyncConflicts().then((value) => {
+      if (seq !== loadSeqRef.current) return;
+      setSyncConflicts(Array.isArray(value) ? value : []);
+    }).catch(() => undefined);
+    await Promise.allSettled([serversTask, skillsTask, clientsTask, conflictsTask]);
   }, [t]);
 
   useEffect(() => { void loadData(); }, []);
@@ -951,9 +963,6 @@ export function McpSkillsPage() {
         <nav className="mcp-nav-bar" aria-label={t('title')}>
           <Tabs variant="segmented" value={activeTab} onChange={setActiveTab} items={tabItems} />
         </nav>
-        <button type="button" className="secondary-button" disabled={importingAgentTools} onClick={() => void handleAutoImport()}>
-          <RotateCw size={14} aria-hidden="true" /><span>{t(importingAgentTools ? 'saving' : 'autoImport')}</span>
-        </button>
       </header>
 
       {actionNotice && (
@@ -994,6 +1003,10 @@ export function McpSkillsPage() {
                 </button>
               </div>
               <div className="mcp-header-actions">
+                <button type="button" className="secondary-button ghost" disabled={importingAgentTools} onClick={() => void handleAutoImport()}>
+                  <RotateCw size={14} className={importingAgentTools ? 'mcp-spin' : undefined} aria-hidden="true" />
+                  <span>{t(importingAgentTools ? 'syncing' : 'autoImport')}</span>
+                </button>
                 <button type="button" className="secondary-button ghost" onClick={() => setImportDialogOpen(true)}>
                   <Upload size={14} aria-hidden="true" /><span>{t('import')}</span>
                 </button>
@@ -1022,7 +1035,7 @@ export function McpSkillsPage() {
                 </>
               )}
               <div className="mcp-server-list" role="list">
-                <ListSection loading={loadState.loading} skeleton={{ wrap: 'mcp-skeleton-list', item: 'mcp-skeleton-row', count: 4 }}
+                <ListSection loading={loadState.serversLoading} skeleton={{ wrap: 'mcp-skeleton-list', item: 'mcp-skeleton-row', count: 4 }}
                   error={loadState.serversError} onRetry={handleRetry} total={servers.length} filtered={filteredServers.length}
                   empty={{
                     icon: <Blocks size={28} />, title: 'noServers', hint: 'noServersHint',
@@ -1037,7 +1050,7 @@ export function McpSkillsPage() {
             </aside>
 
             <main className="mcp-servers-detail">
-              {loadState.loading ? (
+              {loadState.serversLoading ? (
                 <div className="mcp-detail-skeleton surface-panel" aria-busy="true">
                   <span className="sr-only">{t('loading')}</span>
                   <div className="mcp-skeleton-header"><div className="mcp-skeleton-bar" /><div className="mcp-skeleton-bar" /></div>
@@ -1066,6 +1079,10 @@ export function McpSkillsPage() {
                 {skills.length > 0 && <FilterChips ariaLabel={t('skillSource')} value={skillSourceFilter} onChange={setSkillSourceFilter} options={skillFilterOptions} />}
               </div>
               <div className="skills-toolbar-right">
+                <button type="button" className="secondary-button ghost" disabled={importingAgentTools} onClick={() => void handleAutoImport()}>
+                  <RotateCw size={14} className={importingAgentTools ? 'mcp-spin' : undefined} aria-hidden="true" />
+                  <span>{t(importingAgentTools ? 'syncing' : 'autoImport')}</span>
+                </button>
                 {capabilities.canOpenFileManager && (
                   <button type="button" className="secondary-button ghost" onClick={() => void handleOpenFolder()}>
                     <FolderOpen size={14} aria-hidden="true" /><span>{t('openFolder')}</span>
@@ -1081,7 +1098,7 @@ export function McpSkillsPage() {
             </div>
             <div className={`skills-content-wrap${selectedSkill ? ' skills-split-container' : ''}`}>
               <div className={selectedSkill ? 'skills-split-list' : undefined}>
-                <ListSection loading={loadState.loading} skeleton={{ wrap: 'skills-grid', item: 'mcp-skeleton-card', count: 6 }}
+                <ListSection loading={loadState.skillsLoading} skeleton={{ wrap: 'skills-grid', item: 'mcp-skeleton-card', count: 6 }}
                   error={loadState.skillsError} spacedError onRetry={handleRetry} total={skills.length} filtered={filteredSkills.length}
                   empty={{
                     icon: <Sparkles size={36} />, title: 'noSkills', hint: 'noSkillsHint',

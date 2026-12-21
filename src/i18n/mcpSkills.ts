@@ -31,6 +31,7 @@ const messages = {
   cancel: ["取消", "Cancel", "キャンセル", "Отмена", "Cancelar"],
   save: ["保存", "Save", "保存", "Сохранить", "Salvar"],
   saving: ["保存中…", "Saving...", "保存中…", "Сохранение…", "Salvando…"],
+  syncing: ["同步中…", "Syncing...", "同期中…", "Синхронизация…", "Sincronizando…"],
   copy: ["复制", "Copy", "コピー", "Копировать", "Copiar"],
   copied: ["已复制", "Copied", "コピーしました", "Скопировано", "Copiado"],
   copyPath: ["复制路径", "Copy path", "パスをコピー", "Копировать путь", "Copiar caminho"],
