@@ -23,12 +23,31 @@ export type AgentToolClient = {
 export type AgentToolDetection = {
   clients: AgentToolClient[];
   mcpServers: Array<{ key: string; client: string; configPath: string; server: McpServer }>;
-  skills: Array<{ key: string; client: string; name: string; path: string; description: string; enabled: boolean }>;
+  skills: Array<{ key: string; client: string; name: string; path: string; description: string; enabled: boolean; hash: string }>;
   errors: string[];
 };
 
+export type AgentToolSyncConflict = {
+  kind: 'mcp' | 'skill';
+  id: string;
+  name: string;
+  client: string;
+  clientName: string;
+  message: string;
+  agentSummary: string;
+  centerSummary: string;
+};
+
 export type AgentToolImportResult = {
-  added: number; updated: number; skipped: number; errors: string[]; clients: AgentToolClient[];
+  added: number;
+  updated: number;
+  pulled: number;
+  pushed: number;
+  skipped: number;
+  errors: string[];
+  conflicts: string[];
+  conflictItems: AgentToolSyncConflict[];
+  clients: AgentToolClient[];
 };
 
 const MISSING_CMD_PATTERNS = ['not implemented', 'unknown command', 'cannot find command'] as const;
@@ -55,6 +74,9 @@ export const exportMcpServersJson = () => invoke<string>('export_mcp_servers_jso
 export const listSkills = () => invoke<SkillEntry[]>('list_skills');
 export const setSkillEnabled = (path: string, enabled: boolean, clients?: Record<string, boolean>) => invoke<SkillEntry>('set_skill_enabled', { path, enabled, ...(clients ? { clients } : {}) });
 export const setSkillClientEnabled = (path: string, client: string, enabled: boolean) => invoke<SkillEntry>('set_skill_client_enabled', { path, client, enabled });
+export const resolveMcpSyncConflict = (id: string, client: string, source: 'center' | 'agent') => invoke<McpServer>('resolve_mcp_sync_conflict', { id, client, source });
+export const resolveSkillSyncConflict = (path: string, client: string, source: 'center' | 'agent') => invoke<SkillEntry>('resolve_skill_sync_conflict', { path, client, source });
+export const getAgentToolSyncConflicts = () => invoke<AgentToolSyncConflict[]>('get_agent_tool_sync_conflicts_command');
 export const listAgentToolClients = () => invoke<AgentToolClient[]>('list_agent_tool_clients_command');
 export const detectAgentTools = () => invoke<AgentToolDetection>('detect_agent_tools_command');
 export const autoImportAgentTools = () => invoke<AgentToolImportResult>('auto_import_agent_tools_command');

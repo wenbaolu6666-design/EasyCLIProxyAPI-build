@@ -283,13 +283,18 @@ pub(crate) fn scan_root(root: &Path, source: &str, out: &mut Vec<SkillEntry>, li
     );
 }
 
-fn load_skill_states() -> Result<BTreeMap<String, bool>, String> {
+pub(crate) fn load_skill_states() -> Result<BTreeMap<String, bool>, String> {
     match fs::read(core_base_dir()?.join("skill-states.json")) {
         Ok(content) => serde_json::from_slice(&content)
             .map_err(|e| format!("Failed to parse skill states: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(e) => Err(format!("Failed to read skill states: {e}")),
     }
+}
+
+pub(crate) fn write_skill_states(states: &BTreeMap<String, bool>) -> Result<(), String> {
+    let content = serde_json::to_vec_pretty(states).map_err(|e| e.to_string())?;
+    write_bytes_atomically(&core_base_dir()?.join("skill-states.json"), &content)
 }
 
 pub(crate) fn load_skill_client_targets() -> Result<BTreeMap<String, BTreeMap<String, bool>>, String>
@@ -311,6 +316,54 @@ pub(crate) fn write_skill_client_targets(
 
 pub(crate) fn skill_content_hash(path: &str) -> Option<String> {
     fs::read(path).ok().map(|bytes| sha256_bytes(&bytes))
+}
+
+fn collect_skill_tree_hashes(
+    dir: &Path,
+    root: &Path,
+    files: &mut Vec<(String, String)>,
+    depth: usize,
+) -> std::io::Result<()> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if name.to_str() == Some(".ecpa-managed") {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if file_type.is_dir() && !file_type.is_symlink() {
+            collect_skill_tree_hashes(&path, root, files, depth + 1)?;
+        } else if file_type.is_symlink() && path.is_dir() {
+            files.push((
+                relative,
+                sha256_bytes(&fs::read_link(&path)?.to_string_lossy().as_bytes()),
+            ));
+        } else if path.is_file() {
+            files.push((relative, sha256_bytes(&fs::read(&path)?)));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn skill_tree_hash(path: &str) -> Option<String> {
+    let file = Path::new(path);
+    if file.file_name()?.to_str()? != "SKILL.md" {
+        return None;
+    }
+    let dir = file.parent()?;
+    let mut files = Vec::new();
+    collect_skill_tree_hashes(dir, dir, &mut files, 0).ok()?;
+    Some(sha256_bytes(&serde_json::to_vec(&files).ok()?))
 }
 
 fn find_matching_root(
@@ -422,7 +475,9 @@ pub(crate) fn list_skills() -> Result<Vec<SkillEntry>, String> {
         if let Some(clients) = client_targets.get(&entry.path) {
             entry.clients = clients.clone();
         }
-        let hash = skill_content_hash(&entry.path).unwrap_or_else(|| entry.id.clone());
+        let hash = skill_tree_hash(&entry.path)
+            .or_else(|| skill_content_hash(&entry.path))
+            .unwrap_or_else(|| entry.id.clone());
         if let Some(&index) = by_hash.get(&hash) {
             let existing = &mut merged[index];
             existing.file_count = existing.file_count.max(entry.file_count);
@@ -490,7 +545,16 @@ pub(crate) fn set_skill_enabled(
             .unwrap_or_default()
     });
     entry.clients = targets.clone();
-    if source == "openclaw" {
+    let mut sync_state = crate::agent_tools::load_agent_tool_sync_state().unwrap_or_default();
+    for (client, client_enabled) in &targets {
+        crate::agent_tools::preflight_skill_client_sync(
+            &canonical,
+            client,
+            enabled && *client_enabled,
+            &sync_state,
+        )?;
+    }
+    if source == "openclaw" && !targets.contains_key("openclaw") {
         let home = home_directory().ok_or("Failed to resolve home directory")?;
         sync_skill_enabled_to_openclaw_at_path(
             &entry.id,
@@ -499,14 +563,20 @@ pub(crate) fn set_skill_enabled(
         )?;
     }
     for (client, client_enabled) in &targets {
-        crate::agent_tools::sync_skill_for_client(&canonical, client, enabled && *client_enabled)?;
+        crate::agent_tools::sync_skill_for_client_guarded(
+            &canonical,
+            client,
+            enabled && *client_enabled,
+            &mut sync_state,
+            false,
+        )?;
     }
     let mut states = load_skill_states().unwrap_or_default();
     states.insert(canonical_key.clone(), enabled);
-    let content = serde_json::to_vec_pretty(&states).map_err(|e| e.to_string())?;
-    write_bytes_atomically(&core_base_dir()?.join("skill-states.json"), &content)?;
+    write_skill_states(&states)?;
     client_targets.insert(canonical_key, targets);
     write_skill_client_targets(&client_targets)?;
+    crate::agent_tools::write_agent_tool_sync_state(&sync_state)?;
     Ok(entry)
 }
 
@@ -528,11 +598,40 @@ pub(crate) fn set_skill_client_enabled(
     let mut entry = build_entry_from_body(&canonical, &root, &source, global_enabled, &body)?;
     let canonical_key = canonical.to_string_lossy().into_owned();
     let mut client_targets = load_skill_client_targets().unwrap_or_default();
-    let targets = client_targets.entry(canonical_key.clone()).or_default();
-    targets.insert(client.clone(), enabled);
+    let mut sync_state = crate::agent_tools::load_agent_tool_sync_state().unwrap_or_default();
+    crate::agent_tools::sync_skill_for_client_guarded(
+        &canonical,
+        &client,
+        global_enabled && enabled,
+        &mut sync_state,
+        false,
+    )?;
+    let targets = client_targets.entry(canonical_key).or_default();
+    targets.insert(client, enabled);
     entry.clients = targets.clone();
-    crate::agent_tools::sync_skill_for_client(&canonical, &client, global_enabled && enabled)?;
     write_skill_client_targets(&client_targets)?;
+    crate::agent_tools::write_agent_tool_sync_state(&sync_state)?;
+    Ok(entry)
+}
+
+#[ecpa_macros::ecpa_command]
+pub(crate) fn resolve_skill_sync_conflict(
+    path: String,
+    client: String,
+    source: String,
+) -> Result<SkillEntry, String> {
+    let (canonical, root, entry_source) = resolve_skill_file(&path)?;
+    let updated_clients =
+        crate::agent_tools::resolve_skill_conflict_with_sync(&canonical, &client, &source)?;
+    let global_enabled = load_skill_states()
+        .unwrap_or_default()
+        .get(canonical.to_string_lossy().as_ref())
+        .copied()
+        .unwrap_or(true);
+    let body =
+        fs::read_to_string(&canonical).map_err(|e| format!("Failed to read skill file: {e}"))?;
+    let mut entry = build_entry_from_body(&canonical, &root, &entry_source, global_enabled, &body)?;
+    entry.clients = updated_clients;
     Ok(entry)
 }
 

@@ -185,24 +185,34 @@ fn validate_server_fields(
     Ok(())
 }
 
-pub(crate) fn save_mcp_server_to_path(path: &Path, mut s: McpServer) -> Result<McpServer, String> {
+pub(crate) fn normalize_server(mut s: McpServer) -> McpServer {
     s.name = s.name.trim().into();
     s.id = s.id.trim().into();
     s.transport = s.transport.trim().to_lowercase();
     s.command = trim_non_empty(s.command);
     s.url = trim_non_empty(s.url);
     s.description = trim_non_empty(s.description);
+    s
+}
+
+pub(crate) fn validate_server_for_save(servers: &[McpServer], s: &McpServer) -> Result<(), String> {
+    let pos = servers.iter().position(|e| e.id == s.id);
+    let dup = servers
+        .iter()
+        .any(|e| e.id != s.id && e.name.eq_ignore_ascii_case(&s.name));
+    validate_server_fields(s, pos.is_some(), servers.len(), dup)
+}
+
+pub(crate) fn save_mcp_server_to_path(path: &Path, s: McpServer) -> Result<McpServer, String> {
+    let mut s = normalize_server(s);
     mutate_servers(path, |servers| {
         if s.id.is_empty() {
             s.id = deduplicate_with(&generate_slug(&s.name), |c| {
                 servers.iter().any(|e| e.id == c)
             });
         }
+        validate_server_for_save(servers, &s)?;
         let pos = servers.iter().position(|e| e.id == s.id);
-        let dup = servers
-            .iter()
-            .any(|e| e.id != s.id && e.name.eq_ignore_ascii_case(&s.name));
-        validate_server_fields(&s, pos.is_some(), servers.len(), dup)?;
         if let Some(i) = pos {
             servers[i] = s.clone();
         } else {
@@ -251,42 +261,17 @@ pub(crate) fn list_mcp_servers() -> Result<Vec<McpServer>, String> {
 
 #[ecpa_macros::ecpa_command]
 pub(crate) fn save_mcp_server(server: McpServer) -> Result<McpServer, String> {
-    crate::agent_tools::validate_mcp_clients(server.clients.keys().map(String::as_str))?;
-    let path = mcp_servers_file_path()?;
-    let previous = read_servers_from_path(&path)?
-        .into_iter()
-        .find(|existing| existing.id == server.id);
-    let saved = save_mcp_server_to_path(&mcp_servers_file_path()?, server)?;
-    if let Some(previous) = previous {
-        for client in previous.clients.keys() {
-            if !saved.clients.contains_key(client) || previous.name != saved.name {
-                crate::agent_tools::remove_mcp_server_from_client(&previous, client)?;
-            }
-        }
-    }
-    crate::agent_tools::sync_mcp_server_for_clients(&saved)?;
-    Ok(saved)
+    crate::agent_tools::save_mcp_server_with_sync(&mcp_servers_file_path()?, server)
 }
 
 #[ecpa_macros::ecpa_command]
 pub(crate) fn delete_mcp_server(id: String) -> Result<(), String> {
-    let path = mcp_servers_file_path()?;
-    let server = read_servers_from_path(&path)?
-        .into_iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| format!("MCP server with id '{id}' not found"))?;
-    for client in server.clients.keys() {
-        crate::agent_tools::remove_mcp_server_from_client(&server, client)?;
-    }
-    delete_mcp_server_from_path(&path, &id)?;
-    Ok(())
+    crate::agent_tools::delete_mcp_server_with_sync(&mcp_servers_file_path()?, &id)
 }
 
 #[ecpa_macros::ecpa_command]
 pub(crate) fn set_mcp_server_enabled(id: String, enabled: bool) -> Result<McpServer, String> {
-    let saved = set_mcp_server_enabled_at_path(&mcp_servers_file_path()?, &id, enabled)?;
-    crate::agent_tools::sync_mcp_server_for_clients(&saved)?;
-    Ok(saved)
+    crate::agent_tools::set_mcp_server_enabled_with_sync(&mcp_servers_file_path()?, &id, enabled)
 }
 
 #[ecpa_macros::ecpa_command]
@@ -295,18 +280,26 @@ pub(crate) fn set_mcp_server_client_enabled(
     client: String,
     enabled: bool,
 ) -> Result<McpServer, String> {
-    crate::agent_tools::validate_mcp_client(&client)?;
-    let path = mcp_servers_file_path()?;
-    let saved = mutate_servers(&path, |servers| {
-        let server = servers
-            .iter_mut()
-            .find(|s| s.id == id)
-            .ok_or_else(|| format!("MCP server with id '{id}' not found"))?;
-        server.clients.insert(client.clone(), enabled);
-        Ok(server.clone())
-    })?;
-    crate::agent_tools::sync_mcp_server_for_client(&saved, &client, enabled)?;
-    Ok(saved)
+    crate::agent_tools::set_mcp_server_client_enabled_with_sync(
+        &mcp_servers_file_path()?,
+        &id,
+        &client,
+        enabled,
+    )
+}
+
+#[ecpa_macros::ecpa_command]
+pub(crate) fn resolve_mcp_sync_conflict(
+    id: String,
+    client: String,
+    source: String,
+) -> Result<McpServer, String> {
+    crate::agent_tools::resolve_mcp_conflict_with_sync(
+        &mcp_servers_file_path()?,
+        &id,
+        &client,
+        &source,
+    )
 }
 
 #[derive(Serialize)]
@@ -448,7 +441,11 @@ pub(crate) fn import_mcp_servers_json_to_path(
                             })
                             .collect()
                     })
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| {
+                        existing_idx
+                            .map(|idx| servers[idx].clients.clone())
+                            .unwrap_or_default()
+                    }),
             };
             if let Err(reason) =
                 validate_server_fields(&candidate, existing_idx.is_some(), servers.len(), false)

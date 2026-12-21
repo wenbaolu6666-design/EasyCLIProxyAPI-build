@@ -377,8 +377,14 @@
 .mcp-form-field--tight { padding-top: 4px; }
 .mcp-agent-targets { display: flex; flex-direction: column; gap: 8px; padding: 12px 0 4px; border-top: 1px solid var(--border-color); }
 .mcp-agent-targets--inline { flex-direction: row; flex-wrap: wrap; padding-top: 8px; }
+.mcp-agent-toggle-wrap { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .mcp-agent-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 10px; border: 1px solid var(--border-color); border-radius: var(--radius-md); background: var(--bg-secondary); font-size: 12px; color: var(--text-primary); }
-.mcp-agent-targets--inline .mcp-agent-toggle { min-width: 180px; flex: 1 1 180px; }
+.mcp-agent-targets--inline .mcp-agent-toggle-wrap { min-width: 180px; flex: 1 1 180px; }
+.mcp-conflict-summary { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+.mcp-conflict-list { display: flex; flex-direction: column; gap: 6px; }
+.mcp-conflict-strip { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 7px 10px; border: 1px solid color-mix(in srgb, var(--color-warning) 35%, transparent); border-radius: var(--radius-md); background: color-mix(in srgb, var(--color-warning) 10%, var(--bg-secondary)); font-size: 12px; color: var(--text-primary); }
+.mcp-conflict-text { flex: 1 1 200px; min-width: 0; line-height: 1.4; }
+.mcp-conflict-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .mcp-code-input { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; line-height: 1.5; }
 .mcp-retry-button { margin-top: 8px; }
 .mcp-form-field label, .mcp-form-field-label {

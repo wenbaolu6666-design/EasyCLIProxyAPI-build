@@ -16,10 +16,12 @@ import { useI18n } from '../i18n';
 import { useRuntimeCapabilities } from '../services/platform';
 import { mcpSkillsText, type McpSkillsMessageKey } from '../i18n/mcpSkills';
 import {
-  autoImportAgentTools, deleteMcpServer, errorMessage, exportMcpServersJson, getSkillDetail, importMcpServersJson,
-  isBackendMissingError, isPreviewCommandMissing, listAgentToolClients, listMcpServers, listSkills,
-  openMcpSkillsDirectory, saveMcpServer, setMcpServerClientEnabled, setMcpServerEnabled, setSkillClientEnabled,
-  setSkillEnabled, type AgentToolClient, type ImportResult, type McpServer, type McpTransport, type SkillEntry, type SkillSource,
+  autoImportAgentTools, deleteMcpServer, errorMessage, exportMcpServersJson, getAgentToolSyncConflicts,
+  getSkillDetail, importMcpServersJson, isBackendMissingError, isPreviewCommandMissing,
+  listAgentToolClients, listMcpServers, listSkills, openMcpSkillsDirectory, resolveMcpSyncConflict,
+  resolveSkillSyncConflict, saveMcpServer, setMcpServerClientEnabled, setMcpServerEnabled,
+  setSkillClientEnabled, setSkillEnabled, type AgentToolClient, type AgentToolSyncConflict,
+  type ImportResult, type McpServer, type McpTransport, type SkillEntry, type SkillSource,
 } from '../services/mcpSkills';
 import './McpSkillsPage.css';
 
@@ -333,9 +335,10 @@ const ServerRow = memo(function ServerRow({ server, selected, rowError, actions 
   );
 });
 
-const ServerDetailPanel = memo(function ServerDetailPanel({ server, clients, confirmingDelete, actions, onClientToggle }: {
-  server: McpServer; clients: AgentToolClient[]; confirmingDelete: boolean; actions: ServerActions;
+const ServerDetailPanel = memo(function ServerDetailPanel({ server, clients, conflicts, confirmingDelete, actions, onClientToggle, onResolveConflict }: {
+  server: McpServer; clients: AgentToolClient[]; conflicts: AgentToolSyncConflict[]; confirmingDelete: boolean; actions: ServerActions;
   onClientToggle: (server: McpServer, client: string, enabled: boolean) => void;
+  onResolveConflict: (conflict: AgentToolSyncConflict, source: 'center' | 'agent') => void;
 }) {
   const t = useMcpT();
   const rawJson = useMemo(() => JSON.stringify(server, null, 2), [server]);
@@ -386,13 +389,27 @@ const ServerDetailPanel = memo(function ServerDetailPanel({ server, clients, con
       </dl>
       <div className="mcp-agent-targets">
         <div className="mcp-form-field-label"><span>{t('targetAgents')}</span></div>
-        {clients.filter((client) => client.mcpSupported).map((client) => (
-          <div key={client.id} className="mcp-agent-toggle">
-            <span>{client.name}</span>
-            <Switch size="sm" checked={Boolean(server.clients?.[client.id])}
-              onChange={(event) => onClientToggle(server, client.id, event.target.checked)} />
-          </div>
-        ))}
+        {clients.filter((client) => client.mcpSupported).map((client) => {
+          const conflict = conflicts.find((item) => item.kind === 'mcp' && item.id === server.id && item.client === client.id);
+          return (
+            <div key={client.id} className="mcp-agent-toggle-wrap">
+              <div className="mcp-agent-toggle">
+                <span>{client.name}</span>
+                <Switch size="sm" checked={Boolean(server.clients?.[client.id])}
+                  onChange={(event) => onClientToggle(server, client.id, event.target.checked)} />
+              </div>
+              {conflict && (
+                <div className="mcp-conflict-strip" role="alert">
+                  <span className="mcp-conflict-text">{conflict.message}</span>
+                  <div className="mcp-conflict-actions">
+                    <button type="button" className="secondary-button compact-button" onClick={() => onResolveConflict(conflict, 'agent')}>{t('conflictUseAgent')}</button>
+                    <button type="button" className="secondary-button compact-button" onClick={() => onResolveConflict(conflict, 'center')}>{t('conflictKeepCenter')}</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
         {clients.filter((client) => client.mcpSupported).length === 0 && <span className="mcp-field-hint">{t('noDetectedAgents')}</span>}
       </div>
       <details className="mcp-raw-json-details">
@@ -431,9 +448,10 @@ const SkillCard = memo(function SkillCard({ skill, selected, rowError, onSelect,
   );
 });
 
-const SkillDetailPanel = memo(function SkillDetailPanel({ skill, clients, rowError, onClose, onToggle, onClientToggle }: {
-  skill: SkillEntry; clients: AgentToolClient[]; rowError?: string; onClose: () => void; onToggle: (s: SkillEntry) => void;
+const SkillDetailPanel = memo(function SkillDetailPanel({ skill, clients, conflicts, rowError, onClose, onToggle, onClientToggle, onResolveConflict }: {
+  skill: SkillEntry; clients: AgentToolClient[]; conflicts: AgentToolSyncConflict[]; rowError?: string; onClose: () => void; onToggle: (s: SkillEntry) => void;
   onClientToggle: (skill: SkillEntry, client: string, enabled: boolean) => void;
+  onResolveConflict: (conflict: AgentToolSyncConflict, source: 'center' | 'agent') => void;
 }) {
   const t = useMcpT();
   const [state, setState] = useState<{ loading: boolean; detail: string | null; error: string | null }>({ loading: true, detail: null, error: null });
@@ -476,13 +494,27 @@ const SkillDetailPanel = memo(function SkillDetailPanel({ skill, clients, rowErr
             <CopyActionButton className="skill-copy-path-btn" text={skill.path} labelKey="copyPath" copiedKey="copiedPath" />
           </div>
           <div className="mcp-agent-targets mcp-agent-targets--inline">
-            {clients.filter((client) => client.skillSupported).map((client) => (
-              <div key={client.id} className="mcp-agent-toggle">
-                <span>{client.name}</span>
-                <Switch size="sm" checked={Boolean(skill.clients?.[client.id])}
-                  onChange={(event) => onClientToggle(skill, client.id, event.target.checked)} />
-              </div>
-            ))}
+            {clients.filter((client) => client.skillSupported).map((client) => {
+              const conflict = conflicts.find((item) => item.kind === 'skill' && item.id === skill.path && item.client === client.id);
+              return (
+                <div key={client.id} className="mcp-agent-toggle-wrap">
+                  <div className="mcp-agent-toggle">
+                    <span>{client.name}</span>
+                    <Switch size="sm" checked={Boolean(skill.clients?.[client.id])}
+                      onChange={(event) => onClientToggle(skill, client.id, event.target.checked)} />
+                  </div>
+                  {conflict && (
+                    <div className="mcp-conflict-strip" role="alert">
+                      <span className="mcp-conflict-text">{conflict.message}</span>
+                      <div className="mcp-conflict-actions">
+                        <button type="button" className="secondary-button compact-button" onClick={() => onResolveConflict(conflict, 'agent')}>{t('conflictUseAgent')}</button>
+                        <button type="button" className="secondary-button compact-button" onClick={() => onResolveConflict(conflict, 'center')}>{t('conflictKeepCenter')}</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             {clients.filter((client) => client.skillSupported).length === 0 && <span className="mcp-field-hint">{t('noDetectedAgents')}</span>}
           </div>
         </header>
@@ -668,6 +700,7 @@ export function McpSkillsPage() {
   const [servers, setServers] = useState<McpServer[]>([]);
   const [skills, setSkills] = useState<SkillEntry[]>([]);
   const [agentClients, setAgentClients] = useState<AgentToolClient[]>([]);
+  const [syncConflicts, setSyncConflicts] = useState<AgentToolSyncConflict[]>([]);
   const [importingAgentTools, setImportingAgentTools] = useState(false);
   const [loadState, setLoadState] = useState<{ loading: boolean; serversError: LoadError | null; skillsError: LoadError | null }>({
     loading: true, serversError: null, skillsError: null,
@@ -693,7 +726,9 @@ export function McpSkillsPage() {
 
   const loadData = useCallback(async () => {
     setLoadState({ loading: true, serversError: null, skillsError: null });
-    const [serversRes, skillsRes, clientsRes] = await Promise.allSettled([listMcpServers(), listSkills(), listAgentToolClients()]);
+    const [serversRes, skillsRes, clientsRes, conflictsRes] = await Promise.allSettled([
+      listMcpServers(), listSkills(), listAgentToolClients(), getAgentToolSyncConflicts(),
+    ]);
     let serversError: LoadError | null = null;
     let skillsError: LoadError | null = null;
     if (serversRes.status === 'fulfilled') {
@@ -713,6 +748,9 @@ export function McpSkillsPage() {
     }
     if (clientsRes.status === 'fulfilled') {
       setAgentClients(Array.isArray(clientsRes.value) ? clientsRes.value : []);
+    }
+    if (conflictsRes.status === 'fulfilled') {
+      setSyncConflicts(Array.isArray(conflictsRes.value) ? conflictsRes.value : []);
     }
     setLoadState({ loading: false, serversError, skillsError });
   }, [t]);
@@ -783,25 +821,63 @@ export function McpSkillsPage() {
     try {
       const saved = await setMcpServerClientEnabled(server.id, client, enabled);
       setServers((prev) => prev.map((item) => item.id === saved.id ? saved : item));
-    } catch (err) { notify('error', `${t('toggleFailed')}: ${errorMessage(err)}`); }
+      const latestConflicts = await getAgentToolSyncConflicts().catch(() => null);
+      if (latestConflicts) setSyncConflicts(latestConflicts);
+    } catch (err) {
+      notify('error', `${t('toggleFailed')}: ${errorMessage(err)}`);
+      const latestConflicts = await getAgentToolSyncConflicts().catch(() => null);
+      if (latestConflicts) setSyncConflicts(latestConflicts);
+    }
   }, [notify, t]);
 
   const handleSkillClientToggle = useCallback(async (skill: SkillEntry, client: string, enabled: boolean) => {
     try {
       const saved = await setSkillClientEnabled(skill.path, client, enabled);
       setSkills((prev) => prev.map((item) => item.path === saved.path ? saved : item));
-    } catch (err) { notify('error', `${t('toggleFailed')}: ${errorMessage(err)}`); }
+      const latestConflicts = await getAgentToolSyncConflicts().catch(() => null);
+      if (latestConflicts) setSyncConflicts(latestConflicts);
+    } catch (err) {
+      notify('error', `${t('toggleFailed')}: ${errorMessage(err)}`);
+      const latestConflicts = await getAgentToolSyncConflicts().catch(() => null);
+      if (latestConflicts) setSyncConflicts(latestConflicts);
+    }
   }, [notify, t]);
+
+  const handleResolveConflict = useCallback(async (conflict: AgentToolSyncConflict, source: 'center' | 'agent') => {
+    try {
+      if (conflict.kind === 'mcp') {
+        const saved = await resolveMcpSyncConflict(conflict.id, conflict.client, source);
+        setServers((prev) => prev.map((item) => item.id === saved.id ? saved : item));
+      } else {
+        const saved = await resolveSkillSyncConflict(conflict.id, conflict.client, source);
+        setSkills((prev) => prev.map((item) => item.path === saved.path ? saved : item));
+      }
+      notify('success', t('conflictResolved', { name: conflict.name, client: conflict.clientName }));
+      await loadData();
+    } catch (err) {
+      notify('error', `${t('conflictResolveFailed')}: ${errorMessage(err)}`);
+    }
+  }, [loadData, notify, t]);
 
   const handleAutoImport = useCallback(async () => {
     setImportingAgentTools(true);
     try {
       const result = await autoImportAgentTools();
-      const summary = t('autoImportSummary', { added: result.added, updated: result.updated, clients: result.clients.length });
+      setSyncConflicts(Array.isArray(result.conflictItems) ? result.conflictItems : []);
+      const parts = [t('autoImportSummary', {
+        added: result.added, pulled: result.pulled ?? 0, pushed: result.pushed ?? 0,
+        updated: result.updated, clients: result.clients.length,
+      })];
+      if ((result.conflicts?.length ?? 0) > 0) {
+        parts.push(t('autoImportConflicts', { count: result.conflicts.length }));
+      }
       if (result.errors.length > 0) {
-        notify('warn', `${summary} ${t('autoImportPartial', { count: result.errors.length })}`);
+        parts.push(t('autoImportPartial', { count: result.errors.length }));
+      }
+      if ((result.conflicts?.length ?? 0) > 0 || result.errors.length > 0) {
+        notify('warn', parts.join(' '));
       } else {
-        notify('success', summary);
+        notify('success', parts.join(' '));
       }
       await loadData();
     } catch (err) { notify('error', `${t('autoImportFailed')}: ${errorMessage(err)}`); }
@@ -886,6 +962,27 @@ export function McpSkillsPage() {
         </div>
       )}
 
+      {syncConflicts.length > 0 && (
+        <div className="mcp-action-notice-wrap">
+          <Notice tone="warn" variant="box">
+            <div className="mcp-conflict-summary">
+              <span>{t('autoImportConflicts', { count: syncConflicts.length })}</span>
+              <div className="mcp-conflict-list">
+                {syncConflicts.map((conflict) => (
+                  <div key={`${conflict.kind}:${conflict.id}:${conflict.client}`} className="mcp-conflict-strip">
+                    <span className="mcp-conflict-text">{conflict.message}</span>
+                    <div className="mcp-conflict-actions">
+                      <button type="button" className="secondary-button compact-button" onClick={() => void handleResolveConflict(conflict, 'agent')}>{t('conflictUseAgent')}</button>
+                      <button type="button" className="secondary-button compact-button" onClick={() => void handleResolveConflict(conflict, 'center')}>{t('conflictKeepCenter')}</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </Notice>
+        </div>
+      )}
+
       {activeTab === 'mcp' && (
         <div id="mcp-panel-servers" role="tabpanel" aria-labelledby="mcp-subpage-tab-servers">
           <div className="mcp-servers-container">
@@ -949,7 +1046,7 @@ export function McpSkillsPage() {
                   <div className="mcp-skeleton-grid"><SkeletonItems count={6} className="mcp-skeleton-bar" /></div>
                 </div>
               ) : selectedServer ? (
-                <ServerDetailPanel server={selectedServer} clients={agentClients} confirmingDelete={confirmingDeleteServerId === selectedServer.id} actions={serverActions} onClientToggle={(server, client, enabled) => void handleServerClientToggle(server, client, enabled)} />
+                <ServerDetailPanel server={selectedServer} clients={agentClients} conflicts={syncConflicts} confirmingDelete={confirmingDeleteServerId === selectedServer.id} actions={serverActions} onClientToggle={(server, client, enabled) => void handleServerClientToggle(server, client, enabled)} onResolveConflict={(conflict, source) => void handleResolveConflict(conflict, source)} />
               ) : (
                 <div className="mcp-detail-placeholder surface-panel">
                   <p className="mcp-placeholder-text">{t(servers.length === 0 ? 'noServersDetailHint' : 'selectServerHint')}</p>
@@ -1003,7 +1100,7 @@ export function McpSkillsPage() {
                   </div>
                 </ListSection>
               </div>
-              {selectedSkill && <SkillDetailPanel skill={selectedSkill} clients={agentClients} rowError={rowErrors[selectedSkill.path]} onClose={handleCloseSkill} onToggle={handleToggleSkill} onClientToggle={(skill, client, enabled) => void handleSkillClientToggle(skill, client, enabled)} />}
+              {selectedSkill && <SkillDetailPanel skill={selectedSkill} clients={agentClients} conflicts={syncConflicts} rowError={rowErrors[selectedSkill.path]} onClose={handleCloseSkill} onToggle={handleToggleSkill} onClientToggle={(skill, client, enabled) => void handleSkillClientToggle(skill, client, enabled)} onResolveConflict={(conflict, source) => void handleResolveConflict(conflict, source)} />}
             </div>
           </div>
         </div>
