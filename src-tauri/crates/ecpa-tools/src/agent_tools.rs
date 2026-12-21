@@ -625,7 +625,7 @@ fn client_config_path(home: &Path, id: &str) -> Result<PathBuf, String> {
     if id == "claude-code" {
         return Ok(home.join(".claude.json"));
     }
-    let mut paths = client_config_paths(home, id);
+    let paths = client_config_paths(home, id);
     if id == "antigravity-cli" {
         return paths
             .into_iter()
@@ -666,7 +666,7 @@ fn sync_codex_mcp(path: &Path, server: &McpServer, enabled: bool) -> Result<(), 
             entry["args"] = toml_edit::value(args);
             let mut env = toml_edit::InlineTable::new();
             for (key, value) in &server.env {
-                env.insert(key, value.as_str().into())
+                env.insert(key, value.as_str().into());
             }
             entry["env"] = toml_edit::Item::Value(toml_edit::Value::InlineTable(env));
             entry.remove("url");
@@ -678,7 +678,7 @@ fn sync_codex_mcp(path: &Path, server: &McpServer, enabled: bool) -> Result<(), 
             entry["transport"] = toml_edit::value(server.transport.clone());
             let mut headers = toml_edit::InlineTable::new();
             for (key, value) in &server.headers {
-                headers.insert(key, value.as_str().into())
+                headers.insert(key, value.as_str().into());
             }
             entry["http_headers"] = toml_edit::Item::Value(toml_edit::Value::InlineTable(headers));
             entry.remove("command");
@@ -908,7 +908,7 @@ fn portable_path_string(path: &Path) -> String {
     value
         .strip_prefix(r"\\?\")
         .unwrap_or(value.as_ref())
-        .into_owned()
+        .to_owned()
 }
 
 fn sync_codex_skill_enabled(path: &Path, skill_path: &Path, enabled: bool) -> Result<(), String> {
