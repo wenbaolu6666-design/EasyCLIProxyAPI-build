@@ -35,6 +35,7 @@ import {
   isRuntimeOnlyAuthFile as isRuntimeOnly, normalizeAuthFileTags, normalizeOAuthProvider, oauthModelProvidersFromAuthFiles,
   parseAuthFilePriority, resetAuthFileCooldown, setOAuthCredentialFileDisabled, sortAuthFilesByPriority,
 } from '../services/authFiles';
+import { clearAuthFileCooldown } from '../services/authFileCooldown';
 import { copyTextToClipboard } from '../services/clipboard';
 import { resolveCodexMetadata } from '../services/codexSubscription';
 import { getCredentialReauthSnapshot } from '../services/credentialReauth';
@@ -167,6 +168,7 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
         nextFiles.forEach((f) => { const k = quotaKey(f); if (!next[k]) next[k] = idleQuota(); });
         return next;
       });
+      return nextFiles;
     } catch (e) { if (mountedRef.current && requestId === fileRequestRef.current) setError(String(e)); }
     finally { if (mountedRef.current && requestId === fileRequestRef.current) setLoading(false); }
   }, []);
@@ -180,11 +182,18 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
       if (!await askConfirmation({ title: t('authFiles.cooldown.resetTitle'), message: t('authFiles.cooldown.resetConfirm', { name }), confirmText: t('authFiles.cooldown.resetButton') }) || !mountedRef.current) return;
       setCooldownResetting((cur) => new Set(cur).add(authIndex));
       feedback.clearNotice(); setError('');
-      await resetAuthFileCooldown(authIndex);
+      const outcome = await clearAuthFileCooldown(file, {
+        reset: resetAuthFileCooldown,
+        patchStatus: setOAuthCredentialFileDisabled,
+        // The core reports only unexpired restrictions, so this reload is the authoritative check.
+        refresh: async () => {
+          setFileSnapshot((cur) => ({ ...cur, files: cur.files.map((item) => (authFileCooldownResetIndex(item) === authIndex ? { ...item, cooldowns: [] } : item)) }));
+          return await loadFiles(false);
+        },
+      });
       if (!mountedRef.current) return;
-      fileRequestRef.current += 1;
-      setFileSnapshot((cur) => ({ ...cur, files: cur.files.map((item) => (authFileCooldownResetIndex(item) === authIndex ? { ...item, cooldowns: [] } : item)) }));
-      showNotice({ key: 'authFiles.cooldown.resetSuccess', variables: { name } });
+      if (outcome === 'stuck') setError(t('authFiles.cooldown.notClearable', { name }));
+      else showNotice({ key: outcome === 'reload-cleared' ? 'authFiles.cooldown.reloaded' : 'authFiles.cooldown.resetSuccess', variables: { name } });
       await loadFiles(false);
     } catch (e) { if (mountedRef.current) setError(t('authFiles.cooldown.resetFailed', { name, message: e instanceof Error ? e.message : String(e) })); }
     finally {
@@ -623,8 +632,8 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
       </section>
       {runtimeCount > 0 ? <p className="page-footnote">{t('authFiles.runtimeFootnote', { count: runtimeCount })}</p> : null}
 
-      {batchOpen ? <AuthFileBatchDialog files={files.filter((f) => batchScope.has(quotaKey(f)))} onClose={() => setBatchOpen(false)} onChanged={() => loadFiles(false)} /> : null}
-      {tagManagerOpen ? <CredentialTagManager files={files} onClose={() => setTagManagerOpen(false)} onChanged={() => loadFiles(false)} onFilter={(tag) => { setTagFilter(tag ?? ''); setUntaggedOnly(tag === null); setTagManagerOpen(false); }} /> : null}
+      {batchOpen ? <AuthFileBatchDialog files={files.filter((f) => batchScope.has(quotaKey(f)))} onClose={() => setBatchOpen(false)} onChanged={async () => { await loadFiles(false); }} /> : null}
+      {tagManagerOpen ? <CredentialTagManager files={files} onClose={() => setTagManagerOpen(false)} onChanged={async () => { await loadFiles(false); }} onFilter={(tag) => { setTagFilter(tag ?? ''); setUntaggedOnly(tag === null); setTagManagerOpen(false); }} /> : null}
       {settingsName ? (
         <AuthFileSettingsDialog key={settingsName} name={settingsName} displayName={shownNameFor(settingsName)} provider={providerKey(files.find((f) => fileName(f) === settingsName) ?? {})}
           existingTags={tags} existingTagCounts={tagCounts} onClose={() => { setSettingsName(null); void loadFiles(false); }}

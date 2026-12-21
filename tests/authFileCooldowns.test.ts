@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { authFileCooldownResetIndex, resetAuthFileCooldown } from '../src/services/authFiles';
+import { authFileStillCooling, clearAuthFileCooldown, type CooldownClearApi } from '../src/services/authFileCooldown';
 import {
   cooldownReasonKey,
   cooldownRemainingSeconds,
@@ -131,5 +132,111 @@ describe('cooldown snapshot and timer invariants', () => {
     expect(normalizeAuthFileCooldowns([
       { ...model, remaining_seconds: Number.MAX_SAFE_INTEGER },
     ], receivedAtMs)?.records).toBeNull();
+  });
+});
+
+const cooldownRecord = {
+  scope: 'model', model_key: 'provider/model', reason: 'payment_required',
+  retry_at: '2099-01-01T00:00:00Z', remaining_seconds: 600,
+};
+const coolingFile = (auth_index: string) => ({ auth_index, cooldowns: [cooldownRecord] });
+const cooledFile = (auth_index: string) => ({ auth_index, cooldowns: [] });
+const oauthFile = (auth_index: string, extra: Record<string, unknown> = {}) =>
+  ({ auth_index, name: 'cred.json', account_type: 'oauth', source: 'file', ...extra });
+
+function fakeCore(options: { clearsOnReset: boolean; clearsOnReload: boolean }) {
+  const calls: string[] = [];
+  let reloaded = false;
+  const api: CooldownClearApi = {
+    reset: async (authIndex) => { calls.push('reset:' + authIndex); },
+    patchStatus: async (_file, disabled) => { calls.push('disabled:' + disabled); if (!disabled) reloaded = true; },
+    refresh: async () => {
+      calls.push('refresh');
+      return [options.clearsOnReset || (reloaded && options.clearsOnReload) ? cooledFile('a1') : coolingFile('a1')];
+    },
+  };
+  return { api, calls };
+}
+
+describe('credential cooldown clear', () => {
+  let originalWindow: PropertyDescriptor | undefined;
+  beforeEach(() => {
+    originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { value: {}, writable: true, configurable: true });
+  });
+  afterEach(() => {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+
+  it('keeps the plain reset path when the core clears the cooldown', async () => {
+    const core = fakeCore({ clearsOnReset: true, clearsOnReload: true });
+    expect(await clearAuthFileCooldown(oauthFile('a1'), core.api)).toBe('cleared');
+    expect(core.calls).toEqual(['reset:a1', 'refresh']);
+  });
+
+  it('reloads the credential when the core keeps a non-quota cooldown', async () => {
+    const core = fakeCore({ clearsOnReset: false, clearsOnReload: true });
+    expect(await clearAuthFileCooldown(oauthFile('a1'), core.api)).toBe('reload-cleared');
+    expect(core.calls).toEqual(['reset:a1', 'refresh', 'disabled:true', 'disabled:false', 'refresh']);
+  });
+
+  it('reports a cooldown that neither step can clear', async () => {
+    const core = fakeCore({ clearsOnReset: false, clearsOnReload: false });
+    expect(await clearAuthFileCooldown(oauthFile('a1'), core.api)).toBe('stuck');
+    expect(core.calls).toEqual(['reset:a1', 'refresh', 'disabled:true', 'disabled:false', 'refresh']);
+  });
+
+  it('never reloads runtime-only, api-key or already disabled credentials', async () => {
+    for (const file of [
+      { auth_index: 'a1', name: 'runtime.json', runtime_only: true, cooldowns: [cooldownRecord] },
+      { auth_index: 'a1', name: 'key.json', account_type: 'api_key', cooldowns: [cooldownRecord] },
+      oauthFile('a1', { disabled: true, cooldowns: [cooldownRecord] }),
+    ]) {
+      const core = fakeCore({ clearsOnReset: false, clearsOnReload: true });
+      expect(await clearAuthFileCooldown(file, core.api)).toBe('stuck');
+      expect(core.calls).toEqual(['reset:a1', 'refresh']);
+    }
+  });
+
+  it('requires an auth index before calling the core', async () => {
+    const core = fakeCore({ clearsOnReset: true, clearsOnReload: true });
+    await expect(clearAuthFileCooldown({ name: 'cred.json' }, core.api)).rejects.toThrow();
+    expect(core.calls).toEqual([]);
+  });
+
+  it('retries the re-enable once so a transient failure cannot strand the credential', async () => {
+    const calls: string[] = [];
+    let enableAttempts = 0;
+    let refreshes = 0;
+    const api: CooldownClearApi = {
+      reset: async () => { calls.push('reset'); },
+      patchStatus: async (_file, disabled) => {
+        calls.push('disabled:' + disabled);
+        if (!disabled) { enableAttempts += 1; if (enableAttempts === 1) throw new Error('temporary failure'); }
+      },
+      refresh: async () => { calls.push('refresh'); refreshes += 1; return [refreshes === 1 ? coolingFile('a1') : cooledFile('a1')]; },
+    };
+    expect(await clearAuthFileCooldown(oauthFile('a1'), api)).toBe('reload-cleared');
+    expect(calls).toEqual(['reset', 'refresh', 'disabled:true', 'disabled:false', 'disabled:false', 'refresh']);
+  });
+
+  it('surfaces the failure when the credential cannot be re-enabled', async () => {
+    const api: CooldownClearApi = {
+      reset: async () => {},
+      patchStatus: async (_file, disabled) => { if (!disabled) throw new Error('enable failed'); },
+      refresh: async () => [coolingFile('a1')],
+    };
+    await expect(clearAuthFileCooldown(oauthFile('a1'), api)).rejects.toThrow('enable failed');
+  });
+
+  it('only treats unexpired records on the refreshed credential as cooling', () => {
+    expect(authFileStillCooling(undefined, 'a1')).toBe(false);
+    expect(authFileStillCooling([], 'a1')).toBe(false);
+    expect(authFileStillCooling([cooledFile('a2'), cooledFile('a1')], 'a1')).toBe(false);
+    expect(authFileStillCooling([{ auth_index: 'a1' }], 'a1')).toBe(false);
+    expect(authFileStillCooling([{ auth_index: 'a1', cooldowns: null }], 'a1')).toBe(false);
+    expect(authFileStillCooling([coolingFile('a2')], 'a1')).toBe(false);
+    expect(authFileStillCooling([coolingFile('a1')], 'a1')).toBe(true);
   });
 });
