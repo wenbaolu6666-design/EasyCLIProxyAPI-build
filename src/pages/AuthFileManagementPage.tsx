@@ -185,16 +185,13 @@ export function AuthFileManagementPage({ initialProvider, initialStatusFilter, o
       const outcome = await clearAuthFileCooldown(file, {
         reset: resetAuthFileCooldown,
         patchStatus: setOAuthCredentialFileDisabled,
-        // The core reports only unexpired restrictions, so this reload is the authoritative check.
-        refresh: async () => {
-          setFileSnapshot((cur) => ({ ...cur, files: cur.files.map((item) => (authFileCooldownResetIndex(item) === authIndex ? { ...item, cooldowns: [] } : item)) }));
-          return await loadFiles(false);
-        },
+        // 内核仅返回尚未过期的限制记录，直接以刷新结果作为权威状态，不做过早乐观置空；
+        // 且不再在结尾二次 loadFiles，避免多余请求并防止其 setError('') 擦掉 stuck 提示。
+        refresh: () => loadFiles(false),
       });
       if (!mountedRef.current) return;
       if (outcome === 'stuck') setError(t('authFiles.cooldown.notClearable', { name }));
       else showNotice({ key: outcome === 'reload-cleared' ? 'authFiles.cooldown.reloaded' : 'authFiles.cooldown.resetSuccess', variables: { name } });
-      await loadFiles(false);
     } catch (e) { if (mountedRef.current) setError(t('authFiles.cooldown.resetFailed', { name, message: e instanceof Error ? e.message : String(e) })); }
     finally {
       cooldownResetPendingRef.current.delete(authIndex);

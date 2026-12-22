@@ -230,13 +230,42 @@ describe('credential cooldown clear', () => {
     await expect(clearAuthFileCooldown(oauthFile('a1'), api)).rejects.toThrow('enable failed');
   });
 
-  it('only treats unexpired records on the refreshed credential as cooling', () => {
-    expect(authFileStillCooling(undefined, 'a1')).toBe(false);
-    expect(authFileStillCooling([], 'a1')).toBe(false);
+  it('fails closed when refresh after reset returns no list or omits the credential', async () => {
+    for (const files of [undefined, [], [coolingFile('a2')]] as const) {
+      const calls: string[] = [];
+      const api: CooldownClearApi = {
+        reset: async () => { calls.push('reset'); },
+        patchStatus: async (_file, disabled) => { calls.push('disabled:' + disabled); },
+        refresh: async () => { calls.push('refresh'); return files; },
+      };
+      await expect(clearAuthFileCooldown(oauthFile('a1'), api)).rejects.toThrow();
+      expect(calls).toEqual(['reset', 'refresh']);
+    }
+  });
+
+  it('fails closed when refresh after reload cannot confirm the credential state', async () => {
+    const calls: string[] = [];
+    let refreshes = 0;
+    const api: CooldownClearApi = {
+      reset: async () => { calls.push('reset'); },
+      patchStatus: async (_file, disabled) => { calls.push('disabled:' + disabled); },
+      refresh: async () => {
+        calls.push('refresh');
+        refreshes += 1;
+        return refreshes === 1 ? [coolingFile('a1')] : undefined;
+      },
+    };
+    await expect(clearAuthFileCooldown(oauthFile('a1'), api)).rejects.toThrow();
+    expect(calls).toEqual(['reset', 'refresh', 'disabled:true', 'disabled:false', 'refresh']);
+  });
+
+  it('distinguishes cooling, clear and unknown states on the refreshed snapshot', () => {
+    expect(authFileStillCooling(undefined, 'a1')).toBeNull();
+    expect(authFileStillCooling([], 'a1')).toBeNull();
+    expect(authFileStillCooling([coolingFile('a2')], 'a1')).toBeNull();
     expect(authFileStillCooling([cooledFile('a2'), cooledFile('a1')], 'a1')).toBe(false);
     expect(authFileStillCooling([{ auth_index: 'a1' }], 'a1')).toBe(false);
     expect(authFileStillCooling([{ auth_index: 'a1', cooldowns: null }], 'a1')).toBe(false);
-    expect(authFileStillCooling([coolingFile('a2')], 'a1')).toBe(false);
     expect(authFileStillCooling([coolingFile('a1')], 'a1')).toBe(true);
   });
 });
