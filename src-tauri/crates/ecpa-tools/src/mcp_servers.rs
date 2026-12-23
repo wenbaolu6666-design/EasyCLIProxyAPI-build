@@ -33,6 +33,27 @@ pub(crate) struct McpServer {
     pub description: Option<String>,
     #[serde(default)]
     pub clients: BTreeMap<String, bool>,
+    // Only aliases that differ from the display name. Never infer a client's key from a disambiguated label.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub client_names: BTreeMap<String, String>,
+}
+
+impl McpServer {
+    pub(crate) fn agent_name(&self, client: &str) -> &str {
+        self.client_names
+            .get(client)
+            .map(String::as_str)
+            .unwrap_or(&self.name)
+    }
+
+    pub(crate) fn remember_name(&mut self, client: &str, local: &str) {
+        if local != self.name {
+            self.client_names
+                .insert(client.to_owned(), local.to_owned());
+        } else {
+            self.client_names.remove(client);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -141,6 +162,9 @@ fn validate_server_fields(
     existing_count: usize,
     has_dup_name: bool,
 ) -> Result<(), String> {
+    if server.name == "__proto__" {
+        return Err("Invalid MCP server name".into());
+    }
     if server.name.is_empty() {
         return Err("Server name cannot be empty".into());
     }
@@ -306,6 +330,9 @@ pub(crate) fn resolve_mcp_sync_conflict(
 struct ExportedMcpServer<'a> {
     #[serde(rename = "type")]
     transport: &'a str,
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<&'a str>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
@@ -328,6 +355,8 @@ pub(crate) fn export_mcp_servers_from_list(servers: &[McpServer]) -> Result<Stri
                 s.name.as_str(),
                 ExportedMcpServer {
                     transport: &s.transport,
+                    enabled: s.enabled,
+                    description: s.description.as_deref(),
                     command: s.command.as_deref().filter(|c| !c.trim().is_empty()),
                     args: &s.args,
                     env: &s.env,
@@ -412,7 +441,13 @@ pub(crate) fn import_mcp_servers_json_to_path(
                     .get("type")
                     .or_else(|| obj.get("transport"))
                     .and_then(Value::as_str)
-                    .unwrap_or("stdio")
+                    .unwrap_or_else(|| {
+                        if obj.get("url").is_some() {
+                            "http"
+                        } else {
+                            "stdio"
+                        }
+                    })
                     .trim()
                     .to_lowercase(),
                 command: optional_trimmed_str(obj, "command"),
@@ -429,8 +464,16 @@ pub(crate) fn import_mcp_servers_json_to_path(
                 env: extract_string_map(obj, "env"),
                 url: optional_trimmed_str(obj, "url"),
                 headers: extract_string_map(obj, "headers"),
-                enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                description: optional_trimmed_str(obj, "description"),
+                enabled: obj
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .or_else(|| existing_idx.map(|idx| servers[idx].enabled))
+                    .unwrap_or(true),
+                description: optional_trimmed_str(obj, "description")
+                    .or_else(|| existing_idx.and_then(|idx| servers[idx].description.clone())),
+                client_names: existing_idx
+                    .map(|idx| servers[idx].client_names.clone())
+                    .unwrap_or_default(),
                 clients: obj
                     .get("clients")
                     .and_then(Value::as_object)

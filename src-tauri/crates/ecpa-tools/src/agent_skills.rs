@@ -71,7 +71,7 @@ fn candidate_roots() -> Vec<(PathBuf, &'static str)> {
             "antigravity-cli",
             "zcode",
         ] {
-            if let Some(path) = crate::agent_tools::client_skills_path(&h, client) {
+            for path in crate::agent_tools::client_skill_roots(&h, client) {
                 roots.push((path, "project"));
             }
         }
@@ -153,6 +153,10 @@ fn extract_name_and_desc(dir_name: &str, body: &str) -> (String, String) {
 }
 
 pub(crate) fn should_skip_skill_tree_dir(name: &std::ffi::OsStr) -> bool {
+    let text = name.to_string_lossy();
+    if text.starts_with(".ecpa-tmp-") || text.starts_with(".ecpa-bak-") {
+        return true;
+    }
     matches!(
         name.to_str(),
         Some(
@@ -232,9 +236,7 @@ fn walk_skill_root(
             if !should_skip_skill_tree_dir(&entry.file_name()) {
                 subdirs.push(entry.path());
             }
-        } else if entry.file_name() == "SKILL.md"
-            && (ft.is_file() || (ft.is_symlink() && entry.path().is_file()))
-        {
+        } else if entry.file_name() == "SKILL.md" && ft.is_file() {
             has_skill_md = true;
         } else if ft.is_file() {
             direct_other += 1;
@@ -527,8 +529,8 @@ pub(crate) fn list_skills() -> Result<Vec<SkillEntry>, String> {
             }
         }
     }
-    let states = load_skill_states().unwrap_or_default();
-    let client_targets = load_skill_client_targets().unwrap_or_default();
+    let states = load_skill_states()?;
+    let client_targets = load_skill_client_targets()?;
     let mut merged: Vec<SkillEntry> = Vec::new();
     let mut by_hash: HashMap<String, usize> = HashMap::new();
     for mut entry in entries {
@@ -560,17 +562,13 @@ pub(crate) fn list_skills() -> Result<Vec<SkillEntry>, String> {
 #[ecpa_macros::ecpa_command]
 pub(crate) fn get_skill_detail(path: String) -> Result<SkillDetail, String> {
     let (canonical, root, source) = resolve_skill_file(&path)?;
-    let enabled = load_skill_states()
-        .unwrap_or_default()
+    let enabled = load_skill_states()?
         .get(canonical.to_string_lossy().as_ref())
         .copied()
         .unwrap_or(true);
     let body = read_skill_body_bounded(&canonical)?;
     let mut entry = build_entry_from_body(&canonical, &root, &source, enabled, &body)?;
-    if let Some(clients) = load_skill_client_targets()
-        .unwrap_or_default()
-        .get(canonical.to_string_lossy().as_ref())
-    {
+    if let Some(clients) = load_skill_client_targets()?.get(canonical.to_string_lossy().as_ref()) {
         entry.clients = clients.clone();
     }
     Ok(SkillDetail { entry, body })
@@ -600,7 +598,8 @@ pub(crate) fn set_skill_enabled(
         fs::read_to_string(&canonical).map_err(|e| format!("Failed to read skill file: {e}"))?;
     let mut entry = build_entry_from_body(&canonical, &root, &source, enabled, &body)?;
     let canonical_key = canonical.to_string_lossy().into_owned();
-    let mut client_targets = load_skill_client_targets().unwrap_or_default();
+    let mut client_targets = load_skill_client_targets()?;
+    let mut states = load_skill_states()?;
     let targets = clients.unwrap_or_else(|| {
         client_targets
             .get(&canonical_key)
@@ -608,7 +607,7 @@ pub(crate) fn set_skill_enabled(
             .unwrap_or_default()
     });
     entry.clients = targets.clone();
-    let mut sync_state = crate::agent_tools::load_agent_tool_sync_state().unwrap_or_default();
+    let mut sync_state = crate::agent_tools::load_agent_tool_sync_state()?;
     for (client, client_enabled) in &targets {
         crate::agent_tools::preflight_skill_client_sync(
             &canonical,
@@ -634,7 +633,6 @@ pub(crate) fn set_skill_enabled(
             false,
         )?;
     }
-    let mut states = load_skill_states().unwrap_or_default();
     states.insert(canonical_key.clone(), enabled);
     write_skill_states(&states)?;
     client_targets.insert(canonical_key, targets);
@@ -653,15 +651,14 @@ pub(crate) fn set_skill_client_enabled(
     let (canonical, root, source) = resolve_skill_file(&path)?;
     let body =
         fs::read_to_string(&canonical).map_err(|e| format!("Failed to read skill file: {e}"))?;
-    let global_enabled = load_skill_states()
-        .unwrap_or_default()
+    let global_enabled = load_skill_states()?
         .get(canonical.to_string_lossy().as_ref())
         .copied()
         .unwrap_or(true);
     let mut entry = build_entry_from_body(&canonical, &root, &source, global_enabled, &body)?;
     let canonical_key = canonical.to_string_lossy().into_owned();
-    let mut client_targets = load_skill_client_targets().unwrap_or_default();
-    let mut sync_state = crate::agent_tools::load_agent_tool_sync_state().unwrap_or_default();
+    let mut client_targets = load_skill_client_targets()?;
+    let mut sync_state = crate::agent_tools::load_agent_tool_sync_state()?;
     crate::agent_tools::sync_skill_for_client_guarded(
         &canonical,
         &client,
@@ -686,8 +683,7 @@ pub(crate) fn resolve_skill_sync_conflict(
     let (canonical, root, entry_source) = resolve_skill_file(&path)?;
     let updated_clients =
         crate::agent_tools::resolve_skill_conflict_with_sync(&canonical, &client, &source)?;
-    let global_enabled = load_skill_states()
-        .unwrap_or_default()
+    let global_enabled = load_skill_states()?
         .get(canonical.to_string_lossy().as_ref())
         .copied()
         .unwrap_or(true);

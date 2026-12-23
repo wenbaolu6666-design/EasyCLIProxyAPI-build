@@ -16,6 +16,7 @@ fn server(id: &str, name: &str, transport: &str, target: Option<&str>) -> McpSer
         enabled: true,
         description: None,
         clients: BTreeMap::new(),
+        client_names: BTreeMap::new(),
     }
 }
 
@@ -142,6 +143,7 @@ fn export_round_trip_re_importable() {
     s1.args = vec!["--port".into(), "8080".into()];
     s1.env.insert("KEY".into(), "VAL".into());
     s1.description = Some("Description here".into());
+    s1.enabled = false;
 
     let mut s2 = server(
         "mcp-remote",
@@ -166,6 +168,8 @@ fn export_round_trip_re_importable() {
 
     let imported = list_mcp_servers_from_path(&path2).unwrap();
     assert_eq!(imported.len(), 2);
+    assert!(!imported[0].enabled);
+    assert_eq!(imported[0].description.as_deref(), Some("Description here"));
     assert_eq!(imported[0].command.as_deref(), Some("run-server"));
     assert_eq!(imported[0].args, vec!["--port", "8080"]);
     assert_eq!(imported[0].env.get("KEY").map(String::as_str), Some("VAL"));
@@ -320,8 +324,8 @@ fn sync_command_resolves_home_and_saves() {
     srv.args = vec!["hello".into()];
     let saved = save_mcp_server(srv).unwrap();
     assert_eq!(
-        sync_mcp_server_to_openclaw(saved.id.clone()).unwrap(),
-        config_file.to_string_lossy()
+        PathBuf::from(sync_mcp_server_to_openclaw(saved.id.clone()).unwrap()),
+        config_file
     );
     let parsed: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
     assert_eq!(parsed["mcp"]["servers"]["live-test"]["command"], "echo");
