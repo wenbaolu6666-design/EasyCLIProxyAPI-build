@@ -8,6 +8,11 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
+      smoke_run:
+        description: Existing Windows artifact run to verify on a clean runner
+        required: false
+        type: string
+        default: ''
       release_tag:
         description: Optional tag to create after all builds pass (leave empty to build artifacts only)
         required: false
@@ -49,7 +54,7 @@ permissions:
 jobs:
   version:
     name: Resolve app version
-    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.prerelease && inputs.source_sha != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.smoke_run == '' && inputs.release_tag != '' && inputs.prerelease && inputs.source_sha != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -104,7 +109,7 @@ jobs:
 
   sync-tests:
     name: MCP and Skills regression tests (${{ matrix.os }})
-    if: github.event_name == 'workflow_dispatch' && inputs.prerelease && inputs.source_sha != ''
+    if: github.event_name == 'workflow_dispatch' && inputs.smoke_run == '' && inputs.prerelease && inputs.source_sha != ''
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -600,5 +605,53 @@ jobs:
           PACKAGE_NAME: ${{ steps.package.outputs.webui_stem }}
         run: |
           echo "[Download $PACKAGE_NAME]($ARTIFACT_URL) (Headless WebUI, retained for 7 days)." >> "$GITHUB_STEP_SUMMARY"
+
+  desktop-smoke:
+    name: Verify packaged Windows MCP and Skills UI
+    if: github.event_name == 'workflow_dispatch' && inputs.prerelease && inputs.smoke_run != ''
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check test harness
+        shell: pwsh
+        run: |
+          node --check tests/mcp-skills-desktop.cjs
+          if ($LASTEXITCODE -ne 0) { throw "Invalid desktop test" }
+          npm install --prefix "$env:RUNNER_TEMP/ui" --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.59.1
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.smoke_run }}
+          name: EasyCLIProxyAPI-${{ inputs.release_tag }}-Windows-amd64
+          path: bundle
+      - name: Exercise the shipping executable in WebView2
+        shell: pwsh
+        env:
+          TEST_TAG: ${{ inputs.release_tag }}
+          BUILD_RUN: ${{ inputs.smoke_run }}
+        run: |
+          if ($env:TEST_TAG -notmatch '^v0\.3\.159-test\.mcp-skills\.\d+$') { throw "Unexpected package" }
+          $zip = Get-ChildItem -LiteralPath bundle -File -Filter '*.zip' | Select-Object -First 1
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath "$env:RUNNER_TEMP/app"
+          $exe = Get-ChildItem "$env:RUNNER_TEMP/app" -Recurse -Filter 'EasyCLIProxyAPI.exe' -File | Select-Object -First 1
+          $env:EXPECT_VERSION = $env:TEST_TAG.Substring(1)
+          if ($exe.VersionInfo.ProductVersion -ne $env:EXPECT_VERSION -or $exe.VersionInfo.FileVersion -ne $env:EXPECT_VERSION) { throw "Invalid EXE version" }
+          Get-FileHash -LiteralPath $exe.FullName | Format-List
+          $env:DESKTOP_BINARY = $exe.FullName
+          $env:PLAYWRIGHT_MODULE = "$env:RUNNER_TEMP/ui/node_modules/playwright-core"
+          node tests/mcp-skills-desktop.cjs
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mcp-skills-desktop-evidence
+          path: desktop-results
+          if-no-files-found: warn
+          retention-days: 14
 
   # Internal verification only. No publishing, signing or tag creation.
