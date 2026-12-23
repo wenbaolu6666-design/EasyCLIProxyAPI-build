@@ -2,10 +2,14 @@ use crate::{
     cmp_ignore_case, deduplicate_with, home_directory, read_openclaw_config, slugify,
     validate_openclaw_entry_name, write_openclaw_config,
 };
-use ecpa_core::{core_base_dir, ensure_json_object_entry, executable_dir, openclaw_agent_config_path, write_bytes_atomically};
+use ecpa_core::{
+    core_base_dir, ensure_json_object_entry, executable_dir, openclaw_agent_config_path,
+    write_bytes_atomically,
+};
+use ecpa_runtime::sha256_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,6 +25,8 @@ pub(crate) struct SkillEntry {
     pub(crate) source: String,
     pub(crate) enabled: bool,
     pub(crate) file_count: usize,
+    #[serde(default)]
+    pub(crate) clients: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,14 +47,34 @@ fn candidate_roots() -> Vec<(PathBuf, &'static str)> {
         roots.push((h.join(".openclaw/skills"), "openclaw"));
         roots.push((h.join(".openclaw/plugin-skills"), "openclaw"));
         if let Ok(entries) = fs::read_dir(h.join(".openclaw/agents")) {
-            let mut dirs: Vec<PathBuf> = entries.flatten()
-                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()))
-                .map(|e| e.path()).collect();
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| {
+                    e.file_type()
+                        .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+                })
+                .map(|e| e.path())
+                .collect();
             dirs.sort();
-            roots.extend(dirs.into_iter().map(|d| (d.join("agent/workshop-skills"), "workshop")));
+            roots.extend(
+                dirs.into_iter()
+                    .map(|d| (d.join("agent/workshop-skills"), "workshop")),
+            );
         }
         roots.push((h.join("skills"), "project"));
         roots.push((h.join(".agents/skills"), "project"));
+        for client in [
+            "codex",
+            "claude-code",
+            "opencode",
+            "gemini-cli",
+            "antigravity-cli",
+            "zcode",
+        ] {
+            if let Some(path) = crate::agent_tools::client_skills_path(&h, client) {
+                roots.push((path, "project"));
+            }
+        }
     }
     if let Ok(cwd) = std::env::current_dir() {
         roots.push((cwd.join("skills"), "project"));
@@ -62,7 +88,9 @@ fn candidate_roots() -> Vec<(PathBuf, &'static str)> {
 
 fn unquote(s: &str) -> String {
     let t = s.trim();
-    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
         t[1..t.len() - 1].to_string()
     } else {
         t.to_string()
@@ -71,10 +99,14 @@ fn unquote(s: &str) -> String {
 
 fn split_frontmatter(body: &str) -> Option<(&str, &str)> {
     let first_end = body.find('\n').map_or(body.len(), |i| i + 1);
-    if body[..first_end].trim() != "---" { return None; }
+    if body[..first_end].trim() != "---" {
+        return None;
+    }
     let mut offset = first_end;
     while offset < body.len() {
-        let line_end = body[offset..].find('\n').map_or(body.len(), |i| offset + i + 1);
+        let line_end = body[offset..]
+            .find('\n')
+            .map_or(body.len(), |i| offset + i + 1);
         if body[offset..line_end].trim() == "---" {
             return Some((&body[first_end..offset], &body[line_end..]));
         }
@@ -84,11 +116,16 @@ fn split_frontmatter(body: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn parse_frontmatter(body: &str) -> (Option<String>, Option<String>) {
-    let Some((fm, _)) = split_frontmatter(body) else { return (None, None); };
+    let Some((fm, _)) = split_frontmatter(body) else {
+        return (None, None);
+    };
     let (mut name, mut description) = (None, None);
     for line in fm.lines().filter(|l| !l.starts_with([' ', '\t'])) {
-        if let Some(val) = line.strip_prefix("name:") { name.get_or_insert_with(|| unquote(val)); }
-        else if let Some(val) = line.strip_prefix("description:") { description.get_or_insert_with(|| unquote(val)); }
+        if let Some(val) = line.strip_prefix("name:") {
+            name.get_or_insert_with(|| unquote(val));
+        } else if let Some(val) = line.strip_prefix("description:") {
+            description.get_or_insert_with(|| unquote(val));
+        }
     }
     (name, description)
 }
@@ -106,43 +143,98 @@ fn fallback_description(body: &str) -> String {
 fn extract_name_and_desc(dir_name: &str, body: &str) -> (String, String) {
     let (fm_name, fm_desc) = parse_frontmatter(body);
     (
-        fm_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| dir_name.to_string()),
-        fm_desc.filter(|d| !d.trim().is_empty()).unwrap_or_else(|| fallback_description(body)),
+        fm_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| dir_name.to_string()),
+        fm_desc
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| fallback_description(body)),
+    )
+}
+
+pub(crate) fn should_skip_skill_tree_dir(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            ".git"
+                | "__pycache__"
+                | "_queue"
+                | "_quarantine"
+                | "node_modules"
+                | ".venv"
+                | "venv"
+                | ".mypy_cache"
+                | ".pytest_cache"
+                | ".ruff_cache"
+                | ".cache"
+                | ".next"
+                | "dist"
+                | "target"
+        )
     )
 }
 
 fn count_skill_files(dir: &Path, depth: usize) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else { return 0 };
-    entries.flatten().filter_map(|e| { let ft = e.file_type().ok()?; Some((e, ft)) }).map(|(e, ft)| {
-        if ft.is_dir() && !ft.is_symlink() && depth < MAX_SCAN_DEPTH {
-            count_skill_files(&e.path(), depth + 1)
-        } else if ft.is_file() && !(depth == 0 && e.file_name() == "SKILL.md") {
-            1
-        } else {
-            0
-        }
-    }).sum()
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            Some((e, ft))
+        })
+        .map(|(e, ft)| {
+            if ft.is_dir() && !ft.is_symlink() && depth < MAX_SCAN_DEPTH {
+                if should_skip_skill_tree_dir(&e.file_name()) {
+                    0
+                } else {
+                    count_skill_files(&e.path(), depth + 1)
+                }
+            } else if ft.is_file() && !(depth == 0 && e.file_name() == "SKILL.md") {
+                1
+            } else {
+                0
+            }
+        })
+        .sum()
 }
 
 fn skill_slug(dir_name: &str) -> String {
     let slug = slugify(dir_name);
-    if slug.is_empty() { "skill".into() } else { slug }
+    if slug.is_empty() {
+        "skill".into()
+    } else {
+        slug
+    }
 }
 
 /// Single-pass walk: reads each directory at most once, discovering skills up to `MAX_SCAN_DEPTH`
 /// while simultaneously accumulating subtree file counts up to 4 levels deep per skill.
 #[allow(clippy::too_many_arguments)]
 fn walk_skill_root(
-    dir: &Path, depth: usize, count_depth: usize, root_str: &str, source: &str,
-    existing_ids: &mut HashSet<String>, out: &mut Vec<SkillEntry>, limit: usize,
+    dir: &Path,
+    depth: usize,
+    count_depth: usize,
+    root_str: &str,
+    source: &str,
+    existing_ids: &mut HashSet<String>,
+    out: &mut Vec<SkillEntry>,
+    limit: usize,
 ) -> [usize; MAX_SCAN_DEPTH + 1] {
-    let Ok(entries) = fs::read_dir(dir) else { return [0; MAX_SCAN_DEPTH + 1]; };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return [0; MAX_SCAN_DEPTH + 1];
+    };
     let (mut has_skill_md, mut direct_other, mut subdirs) = (false, 0usize, Vec::new());
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() && !ft.is_symlink() {
-            subdirs.push(entry.path());
-        } else if entry.file_name() == "SKILL.md" && (ft.is_file() || (ft.is_symlink() && entry.path().is_file())) {
+            if !should_skip_skill_tree_dir(&entry.file_name()) {
+                subdirs.push(entry.path());
+            }
+        } else if entry.file_name() == "SKILL.md"
+            && (ft.is_file() || (ft.is_symlink() && entry.path().is_file()))
+        {
             has_skill_md = true;
         } else if ft.is_file() {
             direct_other += 1;
@@ -161,9 +253,18 @@ fn walk_skill_root(
         let (name, description) = extract_name_and_desc(dir_name, &body);
         entry_idx = Some(out.len());
         out.push(SkillEntry {
-            id, name, description,
-            path: fs::canonicalize(&skill_md).unwrap_or(skill_md).to_string_lossy().into_owned(),
-            root: root_str.into(), source: source.into(), enabled: true, file_count: 0,
+            id,
+            name,
+            description,
+            path: fs::canonicalize(&skill_md)
+                .unwrap_or(skill_md)
+                .to_string_lossy()
+                .into_owned(),
+            root: root_str.into(),
+            source: source.into(),
+            enabled: true,
+            file_count: 0,
+            clients: BTreeMap::new(),
         });
         sub_count = MAX_SCAN_DEPTH;
     }
@@ -172,8 +273,19 @@ fn walk_skill_root(
     by_dist[0] = direct_other + usize::from(has_skill_md);
     if (depth < MAX_SCAN_DEPTH && out.len() < limit) || sub_count > 0 {
         for subdir in subdirs {
-            let child = walk_skill_root(&subdir, depth + 1, sub_count, root_str, source, existing_ids, out, limit);
-            for d in 0..MAX_SCAN_DEPTH { by_dist[d + 1] += child[d]; }
+            let child = walk_skill_root(
+                &subdir,
+                depth + 1,
+                sub_count,
+                root_str,
+                source,
+                existing_ids,
+                out,
+                limit,
+            );
+            for d in 0..MAX_SCAN_DEPTH {
+                by_dist[d + 1] += child[d];
+            }
         }
     }
     if let Some(idx) = entry_idx {
@@ -183,43 +295,178 @@ fn walk_skill_root(
 }
 
 pub(crate) fn scan_root(root: &Path, source: &str, out: &mut Vec<SkillEntry>, limit: usize) {
-    if !root.is_dir() || out.len() >= limit { return; }
+    if !root.is_dir() || out.len() >= limit {
+        return;
+    }
     let mut existing_ids: HashSet<String> = out.iter().map(|e| e.id.clone()).collect();
-    walk_skill_root(root, 0, 0, &root.to_string_lossy(), source, &mut existing_ids, out, limit);
+    walk_skill_root(
+        root,
+        0,
+        0,
+        &root.to_string_lossy(),
+        source,
+        &mut existing_ids,
+        out,
+        limit,
+    );
 }
 
-fn load_skill_states() -> Result<BTreeMap<String, bool>, String> {
+pub(crate) fn load_skill_states() -> Result<BTreeMap<String, bool>, String> {
     match fs::read(core_base_dir()?.join("skill-states.json")) {
-        Ok(content) => serde_json::from_slice(&content).map_err(|e| format!("Failed to parse skill states: {e}")),
+        Ok(content) => serde_json::from_slice(&content)
+            .map_err(|e| format!("Failed to parse skill states: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(e) => Err(format!("Failed to read skill states: {e}")),
     }
 }
 
-fn find_matching_root(canonical_path: &Path, roots: &[(PathBuf, &'static str)]) -> Option<(PathBuf, &'static str)> {
+pub(crate) fn write_skill_states(states: &BTreeMap<String, bool>) -> Result<(), String> {
+    let content = serde_json::to_vec_pretty(states).map_err(|e| e.to_string())?;
+    write_bytes_atomically(&core_base_dir()?.join("skill-states.json"), &content)
+}
+
+pub(crate) fn load_skill_client_targets() -> Result<BTreeMap<String, BTreeMap<String, bool>>, String>
+{
+    match fs::read(core_base_dir()?.join("skill-clients.json")) {
+        Ok(content) => serde_json::from_slice(&content)
+            .map_err(|e| format!("Failed to parse skill clients: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("Failed to read skill clients: {e}")),
+    }
+}
+
+pub(crate) fn write_skill_client_targets(
+    states: &BTreeMap<String, BTreeMap<String, bool>>,
+) -> Result<(), String> {
+    let content = serde_json::to_vec_pretty(states).map_err(|e| e.to_string())?;
+    write_bytes_atomically(&core_base_dir()?.join("skill-clients.json"), &content)
+}
+
+pub(crate) fn skill_content_hash(path: &str) -> Option<String> {
+    fs::read(path).ok().map(|bytes| sha256_bytes(&bytes))
+}
+
+fn collect_skill_tree_hashes(
+    dir: &Path,
+    root: &Path,
+    files: &mut Vec<(String, String)>,
+    depth: usize,
+) -> std::io::Result<()> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if name.to_str() == Some(".ecpa-managed") {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if file_type.is_dir() && !file_type.is_symlink() {
+            if should_skip_skill_tree_dir(&name) {
+                continue;
+            }
+            collect_skill_tree_hashes(&path, root, files, depth + 1)?;
+        } else if file_type.is_symlink() && path.is_dir() {
+            if should_skip_skill_tree_dir(&name) {
+                continue;
+            }
+            files.push((
+                relative,
+                sha256_bytes(&fs::read_link(&path)?.to_string_lossy().as_bytes()),
+            ));
+        } else if path.is_file() {
+            files.push((relative, sha256_bytes(&fs::read(&path)?)));
+        }
+    }
+    Ok(())
+}
+
+fn skill_tree_cache_key(dir: &Path) -> String {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let raw = canon.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn invalidate_skill_hash_cache(cache: &mut HashMap<String, String>, dir: &Path) {
+    cache.remove(&skill_tree_cache_key(dir));
+}
+
+pub(crate) fn skill_tree_hash_cached(
+    path: &str,
+    cache: &mut HashMap<String, String>,
+) -> Option<String> {
+    let file = Path::new(path);
+    if file.file_name()?.to_str()? != "SKILL.md" {
+        return None;
+    }
+    let dir = file.parent()?;
+    let key = skill_tree_cache_key(dir);
+    if let Some(cached) = cache.get(&key) {
+        return Some(cached.clone());
+    }
+    let mut files = Vec::new();
+    collect_skill_tree_hashes(dir, dir, &mut files, 0).ok()?;
+    let hash = sha256_bytes(&serde_json::to_vec(&files).ok()?);
+    cache.insert(key, hash.clone());
+    Some(hash)
+}
+
+pub(crate) fn skill_tree_hash(path: &str) -> Option<String> {
+    let mut cache = HashMap::new();
+    skill_tree_hash_cached(path, &mut cache)
+}
+
+fn find_matching_root(
+    canonical_path: &Path,
+    roots: &[(PathBuf, &'static str)],
+) -> Option<(PathBuf, &'static str)> {
     roots.iter().find_map(|(candidate, source)| {
         let canon = fs::canonicalize(candidate).ok()?;
-        canonical_path.starts_with(&canon).then_some((canon, *source))
+        canonical_path
+            .starts_with(&canon)
+            .then_some((canon, *source))
     })
 }
 
 fn resolve_skill_file(path: &str) -> Result<(PathBuf, PathBuf, String), String> {
-    let canonical = fs::canonicalize(path).map_err(|e| format!("Failed to canonicalize path '{path}': {e}"))?;
+    let canonical =
+        fs::canonicalize(path).map_err(|e| format!("Failed to canonicalize path '{path}': {e}"))?;
     if canonical.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") || !canonical.is_file() {
         return Err("Target file must be named SKILL.md".into());
     }
-    let (root, source) = find_matching_root(&canonical, &candidate_roots())
-        .ok_or_else(|| format!("Path '{}' is not inside any known skill root", canonical.display()))?;
+    let (root, source) = find_matching_root(&canonical, &candidate_roots()).ok_or_else(|| {
+        format!(
+            "Path '{}' is not inside any known skill root",
+            canonical.display()
+        )
+    })?;
     Ok((canonical, root, source.to_string()))
 }
 
 fn read_skill_body_bounded(path: &Path) -> Result<String, String> {
     let mut buf = Vec::new();
-    fs::File::open(path).map_err(|e| format!("Failed to open skill file: {e}"))?
+    fs::File::open(path)
+        .map_err(|e| format!("Failed to open skill file: {e}"))?
         .take((MAX_DETAIL_BODY_BYTES + 1) as u64)
-        .read_to_end(&mut buf).map_err(|e| format!("Failed to read skill file: {e}"))?;
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read skill file: {e}"))?;
     let truncated = buf.len() > MAX_DETAIL_BODY_BYTES;
-    if truncated { buf.truncate(MAX_DETAIL_BODY_BYTES); }
+    if truncated {
+        buf.truncate(MAX_DETAIL_BODY_BYTES);
+    }
     let mut body = match String::from_utf8(buf) {
         Ok(s) => s,
         Err(e) => {
@@ -229,20 +476,37 @@ fn read_skill_body_bounded(path: &Path) -> Result<String, String> {
             String::from_utf8(bytes).map_err(|err| err.to_string())?
         }
     };
-    if truncated { body.push_str("\n\n… (truncated)"); }
+    if truncated {
+        body.push_str("\n\n… (truncated)");
+    }
     Ok(body)
 }
 
-fn build_entry_from_body(canonical_file: &Path, root: &Path, source: &str, enabled: bool, body: &str) -> Result<SkillEntry, String> {
-    let skill_dir = canonical_file.parent().ok_or("Failed to get skill directory")?;
-    let dir_name = skill_dir.file_name().and_then(|n| n.to_str()).unwrap_or("skill");
+fn build_entry_from_body(
+    canonical_file: &Path,
+    root: &Path,
+    source: &str,
+    enabled: bool,
+    body: &str,
+) -> Result<SkillEntry, String> {
+    let skill_dir = canonical_file
+        .parent()
+        .ok_or("Failed to get skill directory")?;
+    let dir_name = skill_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("skill");
     let (name, description) = extract_name_and_desc(dir_name, body);
     Ok(SkillEntry {
-        id: skill_slug(dir_name), name, description, enabled,
+        id: skill_slug(dir_name),
+        name,
+        description,
+        enabled,
         path: canonical_file.to_string_lossy().into_owned(),
         root: root.to_string_lossy().into_owned(),
         source: source.into(),
         file_count: count_skill_files(skill_dir, 0),
+        clients: BTreeMap::new(),
     })
 }
 
@@ -250,17 +514,45 @@ fn build_entry_from_body(canonical_file: &Path, root: &Path, source: &str, enabl
 pub(crate) fn list_skills() -> Result<Vec<SkillEntry>, String> {
     let (mut entries, mut seen_roots) = (Vec::new(), HashSet::new());
     for (root, source) in candidate_roots() {
-        if let Some(canon) = root.is_dir().then(|| fs::canonicalize(&root).ok()).flatten() {
+        if let Some(canon) = root
+            .is_dir()
+            .then(|| fs::canonicalize(&root).ok())
+            .flatten()
+        {
             if seen_roots.insert(canon.clone()) {
                 scan_root(&canon, source, &mut entries, MAX_SKILLS_LIMIT);
-                if entries.len() >= MAX_SKILLS_LIMIT { break; }
+                if entries.len() >= MAX_SKILLS_LIMIT {
+                    break;
+                }
             }
         }
     }
     let states = load_skill_states().unwrap_or_default();
-    for entry in &mut entries {
-        if let Some(&enabled) = states.get(&entry.path) { entry.enabled = enabled; }
+    let client_targets = load_skill_client_targets().unwrap_or_default();
+    let mut merged: Vec<SkillEntry> = Vec::new();
+    let mut by_hash: HashMap<String, usize> = HashMap::new();
+    for mut entry in entries {
+        if let Some(&enabled) = states.get(&entry.path) {
+            entry.enabled = enabled;
+        }
+        if let Some(clients) = client_targets.get(&entry.path) {
+            entry.clients = clients.clone();
+        }
+        // 列表页仅使用轻量的 SKILL.md 哈希去重，避免遍历大型脚本/动态目录导致 RPC 卡顿；
+        // 三方双向同步与防覆盖保护仍使用忽略无关重目录后的 skill_tree_hash_cached。
+        let hash = skill_content_hash(&entry.path).unwrap_or_else(|| entry.id.clone());
+        if let Some(&index) = by_hash.get(&hash) {
+            let existing = &mut merged[index];
+            existing.file_count = existing.file_count.max(entry.file_count);
+            for (client, enabled) in entry.clients {
+                existing.clients.entry(client).or_insert(enabled);
+            }
+        } else {
+            by_hash.insert(hash, merged.len());
+            merged.push(entry);
+        }
     }
+    let mut entries = merged;
     entries.sort_by(|a, b| cmp_ignore_case(&a.name, &b.name));
     Ok(entries)
 }
@@ -268,33 +560,141 @@ pub(crate) fn list_skills() -> Result<Vec<SkillEntry>, String> {
 #[ecpa_macros::ecpa_command]
 pub(crate) fn get_skill_detail(path: String) -> Result<SkillDetail, String> {
     let (canonical, root, source) = resolve_skill_file(&path)?;
-    let enabled = load_skill_states().unwrap_or_default().get(canonical.to_string_lossy().as_ref()).copied().unwrap_or(true);
+    let enabled = load_skill_states()
+        .unwrap_or_default()
+        .get(canonical.to_string_lossy().as_ref())
+        .copied()
+        .unwrap_or(true);
     let body = read_skill_body_bounded(&canonical)?;
-    let entry = build_entry_from_body(&canonical, &root, &source, enabled, &body)?;
+    let mut entry = build_entry_from_body(&canonical, &root, &source, enabled, &body)?;
+    if let Some(clients) = load_skill_client_targets()
+        .unwrap_or_default()
+        .get(canonical.to_string_lossy().as_ref())
+    {
+        entry.clients = clients.clone();
+    }
     Ok(SkillDetail { entry, body })
 }
 
-pub(crate) fn sync_skill_enabled_to_openclaw_at_path(skill_name: &str, enabled: bool, config_path: &Path) -> Result<(), String> {
+pub(crate) fn sync_skill_enabled_to_openclaw_at_path(
+    skill_name: &str,
+    enabled: bool,
+    config_path: &Path,
+) -> Result<(), String> {
     let sanitized = validate_openclaw_entry_name(skill_name, "Skill")?;
     let mut root = read_openclaw_config(config_path)?;
-    let entries = ensure_json_object_entry(ensure_json_object_entry(&mut root, "skills"), "entries");
+    let entries =
+        ensure_json_object_entry(ensure_json_object_entry(&mut root, "skills"), "entries");
     ensure_json_object_entry(entries, sanitized).insert("enabled".into(), Value::Bool(enabled));
     write_openclaw_config(config_path, &root)
 }
 
 #[ecpa_macros::ecpa_command]
-pub(crate) fn set_skill_enabled(path: String, enabled: bool) -> Result<SkillEntry, String> {
+pub(crate) fn set_skill_enabled(
+    path: String,
+    enabled: bool,
+    clients: Option<BTreeMap<String, bool>>,
+) -> Result<SkillEntry, String> {
     let (canonical, root, source) = resolve_skill_file(&path)?;
-    let body = fs::read_to_string(&canonical).map_err(|e| format!("Failed to read skill file: {e}"))?;
-    let entry = build_entry_from_body(&canonical, &root, &source, enabled, &body)?;
-    if source == "openclaw" {
+    let body =
+        fs::read_to_string(&canonical).map_err(|e| format!("Failed to read skill file: {e}"))?;
+    let mut entry = build_entry_from_body(&canonical, &root, &source, enabled, &body)?;
+    let canonical_key = canonical.to_string_lossy().into_owned();
+    let mut client_targets = load_skill_client_targets().unwrap_or_default();
+    let targets = clients.unwrap_or_else(|| {
+        client_targets
+            .get(&canonical_key)
+            .cloned()
+            .unwrap_or_default()
+    });
+    entry.clients = targets.clone();
+    let mut sync_state = crate::agent_tools::load_agent_tool_sync_state().unwrap_or_default();
+    for (client, client_enabled) in &targets {
+        crate::agent_tools::preflight_skill_client_sync(
+            &canonical,
+            client,
+            enabled && *client_enabled,
+            &sync_state,
+        )?;
+    }
+    if source == "openclaw" && !targets.contains_key("openclaw") {
         let home = home_directory().ok_or("Failed to resolve home directory")?;
-        sync_skill_enabled_to_openclaw_at_path(&entry.id, enabled, &openclaw_agent_config_path(&home))?;
+        sync_skill_enabled_to_openclaw_at_path(
+            &entry.id,
+            enabled,
+            &openclaw_agent_config_path(&home),
+        )?;
+    }
+    for (client, client_enabled) in &targets {
+        crate::agent_tools::sync_skill_for_client_guarded(
+            &canonical,
+            client,
+            enabled && *client_enabled,
+            &mut sync_state,
+            false,
+        )?;
     }
     let mut states = load_skill_states().unwrap_or_default();
-    states.insert(canonical.to_string_lossy().into_owned(), enabled);
-    let content = serde_json::to_vec_pretty(&states).map_err(|e| e.to_string())?;
-    write_bytes_atomically(&core_base_dir()?.join("skill-states.json"), &content)?;
+    states.insert(canonical_key.clone(), enabled);
+    write_skill_states(&states)?;
+    client_targets.insert(canonical_key, targets);
+    write_skill_client_targets(&client_targets)?;
+    crate::agent_tools::write_agent_tool_sync_state(&sync_state)?;
+    Ok(entry)
+}
+
+#[ecpa_macros::ecpa_command]
+pub(crate) fn set_skill_client_enabled(
+    path: String,
+    client: String,
+    enabled: bool,
+) -> Result<SkillEntry, String> {
+    crate::agent_tools::validate_skill_client(&client)?;
+    let (canonical, root, source) = resolve_skill_file(&path)?;
+    let body =
+        fs::read_to_string(&canonical).map_err(|e| format!("Failed to read skill file: {e}"))?;
+    let global_enabled = load_skill_states()
+        .unwrap_or_default()
+        .get(canonical.to_string_lossy().as_ref())
+        .copied()
+        .unwrap_or(true);
+    let mut entry = build_entry_from_body(&canonical, &root, &source, global_enabled, &body)?;
+    let canonical_key = canonical.to_string_lossy().into_owned();
+    let mut client_targets = load_skill_client_targets().unwrap_or_default();
+    let mut sync_state = crate::agent_tools::load_agent_tool_sync_state().unwrap_or_default();
+    crate::agent_tools::sync_skill_for_client_guarded(
+        &canonical,
+        &client,
+        global_enabled && enabled,
+        &mut sync_state,
+        false,
+    )?;
+    let targets = client_targets.entry(canonical_key).or_default();
+    targets.insert(client, enabled);
+    entry.clients = targets.clone();
+    write_skill_client_targets(&client_targets)?;
+    crate::agent_tools::write_agent_tool_sync_state(&sync_state)?;
+    Ok(entry)
+}
+
+#[ecpa_macros::ecpa_command]
+pub(crate) fn resolve_skill_sync_conflict(
+    path: String,
+    client: String,
+    source: String,
+) -> Result<SkillEntry, String> {
+    let (canonical, root, entry_source) = resolve_skill_file(&path)?;
+    let updated_clients =
+        crate::agent_tools::resolve_skill_conflict_with_sync(&canonical, &client, &source)?;
+    let global_enabled = load_skill_states()
+        .unwrap_or_default()
+        .get(canonical.to_string_lossy().as_ref())
+        .copied()
+        .unwrap_or(true);
+    let body =
+        fs::read_to_string(&canonical).map_err(|e| format!("Failed to read skill file: {e}"))?;
+    let mut entry = build_entry_from_body(&canonical, &root, &entry_source, global_enabled, &body)?;
+    entry.clients = updated_clients;
     Ok(entry)
 }
 
