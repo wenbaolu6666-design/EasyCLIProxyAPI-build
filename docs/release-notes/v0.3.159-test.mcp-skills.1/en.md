@@ -1,8 +1,8 @@
-# MCP and Skills agent management test build
+# MCP and Skills management for local agents
 
-- Adds local agent detection and one-click import to the existing MCP and Skills page while keeping create, edit, delete, import, and export.
-- Keeps one central MCP or Skill entry with independent enable/disable switches for multiple detected agents.
-- Syncs save, delete, and enable/disable changes to the selected agents; automatic import itself does not rewrite existing configurations.
-- Fixes ZCode MCP detection, Claude Code configuration paths, Codex Skill toggling, and safe handling of shared Skills directories.
+- Choose installed agents with detected settings in the existing form. Duplicating a server leaves the new targets unselected. Shared servers retain each client’s original name and enable switch.
+- Click Detect & sync to import local settings. Click it again after external edits to pull changes and update linked agents. Save, toggle and confirmed deletion in ECPA update the selected configurations directly.
+- Conflicts preserve both versions for review. A shared skill without a native switch is protected from deletion.
+- Fix Antigravity paths, Codex and Gemini CLI transports, conflicting names, recreation of deleted servers and incomplete listings in large skill libraries.
 
-This build is for feature validation only and is not recommended as a formal upgrade.
+This is a feature test based on 0.3.159. Back up agent settings and skill folders before trying it. Keep the stable version for everyday use.
