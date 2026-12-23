@@ -904,10 +904,10 @@ export function McpSkillsPage() {
     if (!beginWrite()) return;
     try {
       if (conflict.kind === 'mcp') {
-        const saved = await resolveMcpSyncConflict(conflict.id, conflict.client, source);
+        const saved = await resolveMcpSyncConflict(conflict.id, conflict.client, source, conflict.revision);
         setServers((prev) => prev.map((item) => item.id === saved.id ? saved : item));
       } else {
-        const saved = await resolveSkillSyncConflict(conflict.id, conflict.client, source);
+        const saved = await resolveSkillSyncConflict(conflict.id, conflict.client, source, conflict.revision);
         setSkills((prev) => prev.map((item) => item.path === saved.path ? saved : item));
       }
       notify('success', t('conflictResolved', { name: conflict.name, client: conflict.clientName }));

@@ -76,6 +76,7 @@ pub(crate) struct AgentToolSyncConflict {
     pub message: String,
     pub agent_summary: String,
     pub center_summary: String,
+    pub revision: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -902,6 +903,14 @@ fn read_mcp_server_from_client(client: &str, name: &str) -> Result<Option<McpSer
     read_mcp_server_from_client_at_home(&home, client, name)
 }
 
+fn skill_selector_name(file: &Path, fallback: &str) -> String {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|body| crate::agent_skills::parse_frontmatter(&body).0)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
 fn agent_skill_enabled_at_home(
     home: &Path,
     client: &str,
@@ -922,24 +931,18 @@ fn agent_skill_enabled_at_home(
                 .and_then(|value| value.get("config"))
                 .and_then(Value::as_array)
             {
-                let selector = portable_path_string(Path::new(skill_path));
                 for config in configs {
                     let path_matches =
                         config
                             .get("path")
                             .and_then(Value::as_str)
                             .is_some_and(|value| {
-                                let value = portable_path_string(Path::new(value));
-                                if cfg!(windows) {
-                                    value.eq_ignore_ascii_case(&selector)
-                                } else {
-                                    value == selector
-                                }
+                                same_skill_path(Path::new(value), Path::new(skill_path))
                             });
                     let name_matches = config
                         .get("name")
                         .and_then(Value::as_str)
-                        .is_some_and(|value| value.eq_ignore_ascii_case(skill_name));
+                        .is_some_and(|value| value == skill_name);
                     if path_matches || name_matches {
                         enabled = config
                             .get("enabled")
@@ -1117,16 +1120,33 @@ fn set_client_enabled_preserving_others(
     clients.insert(target_client.to_string(), new_enabled);
 }
 
+fn conflict_revision(
+    agent: &str,
+    center: &str,
+    agent_enabled: bool,
+    center_enabled: bool,
+) -> String {
+    sha256_bytes(format!("{agent}/{center}/{agent_enabled}/{center_enabled}").as_bytes())
+}
+
+fn check_revision(expected: &str, actual: String) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err("冲突内容已再次变化，已停止写入。请核对刷新后的两个版本。".into())
+    }
+}
+
 fn mcp_conflict_item(
     server: &McpServer,
     client: &str,
-    agent_present: bool,
+    agent_hash: &str,
     agent_enabled: bool,
     center_enabled: bool,
     reason: &str,
 ) -> AgentToolSyncConflict {
     let label = display_client_name(client);
-    let agent_summary = if !agent_present {
+    let agent_summary = if agent_hash == ABSENT_HASH {
         "智能体侧已移除".to_string()
     } else if agent_enabled {
         "智能体侧已启用（内容或状态有改动）".to_string()
@@ -1140,6 +1160,7 @@ fn mcp_conflict_item(
     };
     AgentToolSyncConflict {
         kind: "mcp".into(),
+        revision: conflict_revision(agent_hash, &mcp_key(server), agent_enabled, center_enabled),
         id: server.id.clone(),
         name: server.name.clone(),
         client: client.to_string(),
@@ -1155,6 +1176,7 @@ fn skill_conflict_item(
     skill_name: &str,
     client: &str,
     agent_hash: &str,
+    center_hash: &str,
     agent_enabled: bool,
     center_enabled: bool,
     reason: &str,
@@ -1174,6 +1196,7 @@ fn skill_conflict_item(
     };
     AgentToolSyncConflict {
         kind: "skill".into(),
+        revision: conflict_revision(agent_hash, center_hash, agent_enabled, center_enabled),
         id: skill_path.to_string_lossy().into_owned(),
         name: skill_name.to_string(),
         client: client.to_string(),
@@ -1520,10 +1543,25 @@ pub(crate) fn resolve_mcp_conflict_with_sync(
     id: &str,
     client: &str,
     source: &str,
+    revision: &str,
 ) -> Result<McpServer, String> {
     validate_mcp_client(client)?;
     let home = home_directory().ok_or("Failed to resolve home directory")?;
     let mut sync_state = load_agent_tool_sync_state()?;
+    let server = read_servers_from_path(path)?
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or("MCP server no longer exists")?;
+    let (_, hash, enabled) = mcp_client_state(&home, client, server.agent_name(client))?;
+    check_revision(
+        revision,
+        conflict_revision(
+            &hash,
+            &mcp_key(&server),
+            enabled,
+            server.enabled && server.clients.get(client) == Some(&true),
+        ),
+    )?;
     let updated = resolve_mcp_conflict_at_home(&home, path, &mut sync_state, id, client, source)?;
     write_agent_tool_sync_state(&sync_state)?;
     Ok(updated)
@@ -1595,7 +1633,6 @@ fn sync_mcp_servers_at_home(
             let action = if action == SyncAction::Conflict
                 && snapshot.is_none()
                 && !center_enabled
-                && !client_has_native_mcp_enabled(&client)
                 && agent_server.is_none()
             {
                 SyncAction::Converged
@@ -1668,7 +1705,7 @@ fn sync_mcp_servers_at_home(
                 let conflict = mcp_conflict_item(
                     server,
                     &item.client,
-                    item.agent_server.is_some(),
+                    &item.agent_hash,
                     item.agent_enabled,
                     item.center_enabled,
                     reason,
@@ -1696,7 +1733,7 @@ fn sync_mcp_servers_at_home(
                 continue;
             }
             match item.action {
-                SyncAction::None if imported_content => {
+                SyncAction::None | SyncAction::Converged if imported_content => {
                     if !dry_run {
                         let effective = server.enabled
                             && server.clients.get(&item.client).copied().unwrap_or(false);
@@ -1748,6 +1785,23 @@ fn sync_mcp_servers_at_home(
                                 item.agent_enabled,
                             );
                             let effective = server.enabled && item.agent_enabled;
+                            // One agent edited the definition while another only toggled it.
+                            // Keep both changes and never snapshot content that was not written.
+                            if imported_content && item.agent_hash != updated_center_hash {
+                                if let Err(err) = sync_mcp_server_for_client_at_home(
+                                    home,
+                                    server,
+                                    &item.client,
+                                    effective,
+                                ) {
+                                    result
+                                        .errors
+                                        .push(format!("{} ({}): {err}", item.client, server.name));
+                                    continue;
+                                }
+                                mcp_cache.remove(&item.client);
+                                result.pushed += 1;
+                            }
                             record_mcp_snapshot(
                                 sync_state,
                                 &server.id,
@@ -1815,7 +1869,7 @@ fn sync_mcp_servers_at_home(
                     let conflict = mcp_conflict_item(
                         server,
                         &item.client,
-                        item.agent_server.is_some(),
+                        &item.agent_hash,
                         item.agent_enabled,
                         item.center_enabled,
                         reason,
@@ -1978,11 +2032,12 @@ fn inspect_skill_target_at_home(
         } else {
             &target_skill_file
         };
+        let name = skill_selector_name(lookup_path, dir_name);
         agent_skill_enabled_at_home(
             home,
             client,
             &lookup_path.to_string_lossy(),
-            dir_name,
+            &name,
             &skill_id,
         )?
     } else {
@@ -2158,7 +2213,7 @@ fn apply_skill_client_sync_at_home(
             sync_codex_skill_enabled(
                 &ecpa_agents::codex_configuration_directory(home).join("config.toml"),
                 source_canonical,
-                dir_name,
+                &skill_selector_name(source_canonical, dir_name),
                 target_enabled,
             )?;
         } else if client == "openclaw" {
@@ -2219,7 +2274,7 @@ fn apply_skill_client_sync_at_home(
             sync_codex_skill_enabled(
                 &ecpa_agents::codex_configuration_directory(home).join("config.toml"),
                 &info.target_skill_file,
-                dir_name,
+                &skill_selector_name(source_canonical, dir_name),
                 target_enabled,
             )?;
         } else if client == "openclaw" {
@@ -2377,12 +2432,35 @@ pub(crate) fn resolve_skill_conflict_with_sync(
     canonical: &Path,
     client: &str,
     source: &str,
+    revision: &str,
 ) -> Result<BTreeMap<String, bool>, String> {
     validate_skill_client(client)?;
     let home = home_directory().ok_or("Failed to resolve home directory")?;
     let mut skill_states = load_skill_states()?;
     let mut skill_targets = load_skill_client_targets()?;
     let mut sync_state = load_agent_tool_sync_state()?;
+    let mut cache = HashMap::new();
+    let center_hash = skill_tree_hash_cached(&canonical.to_string_lossy(), &mut cache)
+        .ok_or("Skill tree could not be read")?;
+    let target =
+        inspect_skill_target_at_home(&home, canonical, client, Some(&center_hash), &mut cache)?;
+    let center_enabled = find_skill_bool_key(&skill_states, canonical)
+        .and_then(|k| skill_states.get(k))
+        .copied()
+        .unwrap_or(true)
+        && find_skill_target_key(&skill_targets, canonical)
+            .and_then(|k| skill_targets.get(k))
+            .and_then(|targets| targets.get(client))
+            == Some(&true);
+    check_revision(
+        revision,
+        conflict_revision(
+            &target.agent_hash,
+            &center_hash,
+            target.agent_enabled,
+            center_enabled,
+        ),
+    )?;
     let clients = resolve_skill_conflict_at_home(
         &home,
         canonical,
@@ -2611,6 +2689,7 @@ fn sync_skills_at_home(
                     &skill_name,
                     &item.client,
                     &item.comparable_agent_hash,
+                    &item.comparable_center_hash,
                     item.info.agent_enabled,
                     item.center_enabled,
                     reason,
@@ -2756,6 +2835,7 @@ fn sync_skills_at_home(
                         &skill_name,
                         &item.client,
                         &item.comparable_agent_hash,
+                        &item.comparable_center_hash,
                         item.info.agent_enabled,
                         item.center_enabled,
                         reason,
@@ -3433,6 +3513,15 @@ fn portable_path_string(path: &Path) -> String {
         .to_owned()
 }
 
+fn same_skill_path(a: &Path, b: &Path) -> bool {
+    if !cfg!(windows) {
+        return a == b;
+    }
+    portable_path_string(a)
+        .replace('\\', "/")
+        .eq_ignore_ascii_case(&portable_path_string(b).replace('\\', "/"))
+}
+
 fn sync_codex_skill_enabled(
     path: &Path,
     skill_path: &Path,
@@ -3457,30 +3546,27 @@ fn sync_codex_skill_enabled(
         .as_array_of_tables_mut()
         .ok_or("Codex skills.config must be an array of tables")?;
     let selector = portable_path_string(skill_path);
-    let mut matched = false;
-    for config in configs.iter_mut() {
-        let path_matches = config
-            .get("path")
-            .and_then(toml_edit::Item::as_str)
-            .is_some_and(|value| {
-                let value = portable_path_string(Path::new(value));
-                if cfg!(windows) {
-                    value.eq_ignore_ascii_case(&selector)
-                } else {
-                    value == selector
-                }
-            });
-        let name_matches = config
-            .get("name")
-            .and_then(toml_edit::Item::as_str)
-            .is_some_and(|value| value.eq_ignore_ascii_case(skill_name));
-        if path_matches || name_matches {
-            config["enabled"] = toml_edit::value(enabled);
-            matched = true;
-            break;
-        }
-    }
-    if !matched {
+    // Codex uses the last matching selector. Never mutate a name-wide rule when
+    // the requested operation targets just one SKILL.md.
+    let last_match = configs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, config)| {
+            let by_path = config
+                .get("path")
+                .and_then(toml_edit::Item::as_str)
+                .is_some_and(|raw| same_skill_path(Path::new(raw), skill_path));
+            let by_name = config
+                .get("name")
+                .and_then(toml_edit::Item::as_str)
+                .is_some_and(|name| name == skill_name);
+            (by_path || by_name).then_some((index, by_path))
+        })
+        .last();
+    if let Some((index, true)) = last_match {
+        configs.get_mut(index).ok_or("Missing Codex skill rule")?["enabled"] =
+            toml_edit::value(enabled);
+    } else {
         let mut config = toml_edit::Table::new();
         config["path"] = toml_edit::value(selector);
         config["enabled"] = toml_edit::value(enabled);

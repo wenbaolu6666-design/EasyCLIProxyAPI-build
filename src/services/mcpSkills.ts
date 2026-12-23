@@ -49,6 +49,7 @@ export type AgentToolSyncConflict = {
   message: string;
   agentSummary: string;
   centerSummary: string;
+  revision: string;
 };
 
 export type AgentToolImportResult = {
@@ -87,8 +88,8 @@ export const exportMcpServersJson = () => invoke<string>('export_mcp_servers_jso
 export const listSkills = () => invoke<SkillEntry[]>('list_skills');
 export const setSkillEnabled = (path: string, enabled: boolean, clients?: Record<string, boolean>) => invoke<SkillEntry>('set_skill_enabled', { path, enabled, ...(clients ? { clients } : {}) });
 export const setSkillClientEnabled = (path: string, client: string, enabled: boolean) => invoke<SkillEntry>('set_skill_client_enabled', { path, client, enabled });
-export const resolveMcpSyncConflict = (id: string, client: string, source: 'center' | 'agent') => invoke<McpServer>('resolve_mcp_sync_conflict', { id, client, source });
-export const resolveSkillSyncConflict = (path: string, client: string, source: 'center' | 'agent') => invoke<SkillEntry>('resolve_skill_sync_conflict', { path, client, source });
+export const resolveMcpSyncConflict = (id: string, client: string, source: 'center' | 'agent', revision: string) => invoke<McpServer>('resolve_mcp_sync_conflict', { id, client, source, revision });
+export const resolveSkillSyncConflict = (path: string, client: string, source: 'center' | 'agent', revision: string) => invoke<SkillEntry>('resolve_skill_sync_conflict', { path, client, source, revision });
 export const getAgentToolSyncConflicts = () => invoke<AgentToolSyncConflict[]>('get_agent_tool_sync_conflicts_command');
 export const listAgentToolClients = () => invoke<AgentToolClient[]>('list_agent_tool_clients_command');
 export const detectAgentTools = () => invoke<AgentToolDetection>('detect_agent_tools_command');

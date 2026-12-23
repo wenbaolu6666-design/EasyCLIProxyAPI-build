@@ -721,12 +721,14 @@ pub(crate) fn resolve_skill_sync_conflict(
     path: String,
     client: String,
     source: String,
+    revision: String,
     options: Option<crate::agent_tools::ToolOptions>,
 ) -> Result<SkillEntry, String> {
     crate::agent_tools::with_tools(options, true, || {
         let (canonical, root, entry_source) = resolve_skill_file(&path)?;
-        let updated_clients =
-            crate::agent_tools::resolve_skill_conflict_with_sync(&canonical, &client, &source)?;
+        let updated_clients = crate::agent_tools::resolve_skill_conflict_with_sync(
+            &canonical, &client, &source, &revision,
+        )?;
         let global_enabled = load_skill_states()?
             .get(canonical.to_string_lossy().as_ref())
             .copied()

@@ -340,6 +340,7 @@ pub(crate) fn resolve_mcp_sync_conflict(
     id: String,
     client: String,
     source: String,
+    revision: String,
     options: Option<crate::agent_tools::ToolOptions>,
 ) -> Result<McpServer, String> {
     crate::agent_tools::with_tools(options, true, || {
@@ -348,6 +349,7 @@ pub(crate) fn resolve_mcp_sync_conflict(
             &id,
             &client,
             &source,
+            &revision,
         )
     })
 }
