@@ -168,6 +168,19 @@ async function main() {
   assert.deepEqual(agentCommands().files.args,['agent-wins']);
   assert.deepEqual(records().find(s=>s.name==='documents').args,['center-wins']);
   await snap('02-conflict');
+  if (!version.endsWith('.1')) {
+    local.mcpServers.files.args=['newer-agent-edit'];
+    write(agy, local);
+    await page.locator('.mcp-conflict-list button').last().click();
+    await page.locator('.mcp-action-notice-wrap .notice-error').waitFor();
+    await idle();
+    assert.deepEqual(agentCommands().files.args,['newer-agent-edit']);
+    assert.deepEqual(records().find(s=>s.name==='documents').args,['center-wins']);
+    pass('stale UI conflict action refuses to overwrite a third edit');
+    local.mcpServers.files.args=['agent-wins'];
+    write(agy, local);
+    await runSync();
+  }
   await page.locator('.mcp-conflict-list button').first().click();
   await idle();
   assert.deepEqual(records().find(s=>s.name==='documents').args,['agent-wins']);
@@ -204,11 +217,28 @@ async function main() {
   assert.equal(exported.mcpServers.imported.enabled,false);
   assert.equal(exported.mcpServers.imported.type,'http');
   pass('JSON import/export retains disabled HTTP service');
+  // Validate protection and recovery when a single agent JSON file becomes invalid.
+  const intact = read(zcode);
+  write(zcode, '{"mcp":{"servers":42}}');
+  await page.locator('.mcp-header-actions > button').first().click();
+  await idle();
+  await page.locator('.mcp-sync-errors').waitFor();
+  assert.equal(read(zcode),'{"mcp":{"servers":42}}');
+  assert.equal(records().find(s=>s.name==='chart').clients.zcode,true);
+  write(zcode,intact);
+  await runSync();
+  pass('malformed client is isolated, reported and recoverable without data loss');
   await page.locator('#mcp-subpage-tab-skills').click();
   await page.locator('.skills-toolbar input[type=search]').fill('Sync demo');
   await page.locator('.skill-card-select').first().click();
   await page.locator('.skill-detail-panel .mcp-markdown-prose').waitFor();
   await snap('04-skills');
+  await page.locator('.skill-detail-panel').getByRole('switch',{name:'Antigravity CLI',exact:true}).click();
+  await idle();
+  await page.locator('.mcp-action-notice-wrap .notice-error').waitFor();
+  assert.ok(fs.existsSync(demoFile));
+  assert.equal(await page.locator('.skill-detail-panel').getByRole('switch',{name:'Antigravity CLI',exact:true}).isChecked(),true);
+  pass('a shared original cannot be removed by a client without a native skill switch');
   await toggle('.skill-detail-panel','Codex');
   assert.match(read(codex),/enabled = false/);
   assert.ok(fs.existsSync(demoFile));
@@ -223,6 +253,19 @@ async function main() {
   assert.ok(!fs.existsSync(path.join(skillRoot,'sync-demo','.ecpa-managed')));
   pass('native skill toggle, managed copy, reverse sync and runtime preservation');
   assert.equal(read(agySettings),agentBefore[3]);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setDeviceMetricsOverride',{width:760,height:820,deviceScaleFactor:1,mobile:false});
+  await page.locator('.skill-detail-header-controls button').click();
+  await page.locator('#mcp-subpage-tab-servers').click();
+  await selectServer('documents');
+  await snap('05-narrow');
+  for (const selector of ['.mcp-skills-page','.mcp-servers-container','.mcp-detail-panel','.mcp-agent-targets']) {
+    const dimensions = await page.locator(selector).first().evaluate(el=>[el.clientWidth,el.scrollWidth]);
+    assert.ok(dimensions[1] <= dimensions[0]+2,selector+' overflowed: '+dimensions);
+  }
+  await cdp.send('Emulation.clearDeviceMetricsOverride');
+  await cdp.detach();
+  pass('narrow-window layout at 760 CSS pixels');
   await page.reload({waitUntil:'domcontentloaded'});
   await nav();
   assert.equal((await rpc('list_mcp_servers')).length,5);
