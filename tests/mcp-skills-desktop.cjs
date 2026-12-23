@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { createHash } = require('node:crypto');
 if (process.env.GITHUB_ACTIONS !== 'true' || process.platform !== 'win32') throw new Error('Only run on a clean GitHub Windows runner');
@@ -51,7 +51,7 @@ for (const dir of [path.join(home,'.codex/skills'),path.join(home,'.gemini/confi
 const fixtureOptions = { executableOverrides:{codex:process.execPath, 'antigravity-cli':process.execPath, zcode:process.execPath} };
 const agentBefore = [codex,agy,zcode,agySettings].map(read);
 const port = 19372;
-const child = spawn(exe, [], { cwd:app, windowsHide:true, env:{...process.env, HOME:home,USERPROFILE:home,
+const child = spawn(exe, [], { cwd:app, windowsHide:true, env:{...process.env, HOME:home,
   CODEX_HOME:path.dirname(codex), WEBVIEW2_USER_DATA_FOLDER:path.join(home,'webview'),
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+' --remote-debugging-address=127.0.0.1 --disable-gpu --no-first-run',
 }, stdio:'inherit' });
@@ -63,6 +63,13 @@ async function until(fn, label, timeout = 45000) {
     if (await fn()) return;
     await delay(150);
   }
+  console.error('WebView status:', child.pid, child.exitCode,child.signalCode, fs.readdirSync(app),fs.existsSync(path.join(home,'webview')));
+  try {
+    const status = execFileSync('pwsh.exe',['-NoProfile','-Command',
+      "if ($PSVersionTable.PSVersion.Major -ne 7) { throw 'PowerShell 7 required' }; Get-Process -Name EasyCLIProxyAPI,msedgewebview2 -ErrorAction SilentlyContinue | Select-Object -First 12 Id,ProcessName,SessionId,MainWindowTitle,Responding |Format-Table -AutoSize; Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Where-Object { $_.CommandLine -match 'remote-debugging-port' } | Select-Object ProcessId,ParentProcessId; Get-NetTCPConnection -State Listen -LocalPort 19372 -ErrorAction SilentlyContinue | Select-Object LocalAddress,OwningProcess; exit 0"
+    ],{encoding:'utf8',windowsHide:true});
+    console.error(status);
+  } catch(error) { console.error(error.message); }
   throw new Error('Timed out waiting for '+label);
 }
 const rpc = (command,args={}) => page.evaluate(({command,args}) => window.__TAURI_INTERNALS__.invoke(command,args), {command,args:{...args,options:fixtureOptions}});
@@ -97,7 +104,7 @@ const toggle = async (where, name) => {
   await until(async()=>await input.isChecked()!==before,'switch '+name,7000);
 };
 async function main() {
-  await until(async()=>{try {return (await fetch('http://127.0.0.1:'+port+'/json/version')).ok;}catch{return false;}},'WebView2 debugging');
+  await until(async()=>{try {return (await fetch('http://127.0.0.1:'+port+'/json/version',{signal:AbortSignal.timeout(1400)})).ok;}catch{return false;}},'WebView2 debugging',60000);
   browser = await chromium.connectOverCDP('http://127.0.0.1:'+port);
   await until(async()=>{page=browser.contexts().flatMap(c=>c.pages()).find(p=>/tauri\.localhost|tauri:/.test(p.url())); return !!page;},'desktop webview');
   page.setDefaultTimeout(22000);

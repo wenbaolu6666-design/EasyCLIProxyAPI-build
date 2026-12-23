@@ -630,6 +630,20 @@ jobs:
           run-id: ${{ inputs.smoke_run }}
           name: EasyCLIProxyAPI-${{ inputs.release_tag }}-Windows-amd64
           path: bundle
+      - name: Verify Microsoft WebView2 runtime on the disposable runner
+        shell: pwsh
+        run: |
+          $runtime = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft/EdgeWebView/Application'
+          if (!(Get-ChildItem -Path "$runtime/*/msedgewebview2.exe" -File -ErrorAction SilentlyContinue)) {
+            $bootstrap = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrap
+            $signature = Get-AuthenticodeSignature -LiteralPath $bootstrap
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Invalid WebView2 signature' }
+            $installer = Start-Process -FilePath $bootstrap -ArgumentList '/silent','/install' -WindowStyle Hidden -PassThru -Wait
+            Write-Host "WebView2 installer exited $($installer.ExitCode)"
+          }
+          Get-ChildItem -Path "$runtime/*/msedgewebview2.exe" -File | Select-Object FullName,Length
+          (Get-Process -Id $PID).SessionId
       - name: Exercise the shipping executable in WebView2
         shell: pwsh
         env:
