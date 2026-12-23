@@ -2,9 +2,7 @@ use crate::{
     cmp_ignore_case, deduplicate_with, home_directory, read_openclaw_config, slugify,
     validate_openclaw_entry_name, write_openclaw_config,
 };
-use ecpa_core::{
-    core_base_dir, ensure_json_object_entry, openclaw_agent_config_path, write_bytes_atomically,
-};
+use ecpa_core::{core_base_dir, ensure_json_object_entry, openclaw_agent_config_path};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -70,11 +68,13 @@ fn mcp_servers_file_path() -> Result<PathBuf, String> {
 }
 
 pub(crate) fn read_servers_from_path(path: &Path) -> Result<Vec<McpServer>, String> {
-    if !path.exists() {
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        crate::agent_tools::observe(path, None);
         return Ok(Vec::new());
     }
     let content =
         fs::read_to_string(path).map_err(|e| format!("Failed to read MCP servers file: {e}"))?;
+    crate::agent_tools::observe(path, Some(content.as_bytes()));
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -85,7 +85,7 @@ pub(crate) fn read_servers_from_path(path: &Path) -> Result<Vec<McpServer>, Stri
 pub(crate) fn write_servers_to_path(path: &Path, servers: &[McpServer]) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(servers)
         .map_err(|e| format!("Failed to serialize MCP servers: {e}"))?;
-    write_bytes_atomically(path, &bytes)
+    crate::agent_tools::write_config(path, &bytes)
 }
 
 fn mutate_servers<T>(
@@ -284,18 +284,38 @@ pub(crate) fn list_mcp_servers() -> Result<Vec<McpServer>, String> {
 }
 
 #[ecpa_macros::ecpa_command]
-pub(crate) fn save_mcp_server(server: McpServer) -> Result<McpServer, String> {
-    crate::agent_tools::save_mcp_server_with_sync(&mcp_servers_file_path()?, server)
+pub(crate) fn save_mcp_server(
+    server: McpServer,
+    options: Option<crate::agent_tools::ToolOptions>,
+) -> Result<McpServer, String> {
+    crate::agent_tools::with_tools(options, true, || {
+        crate::agent_tools::save_mcp_server_with_sync(&mcp_servers_file_path()?, server)
+    })
 }
 
 #[ecpa_macros::ecpa_command]
-pub(crate) fn delete_mcp_server(id: String) -> Result<(), String> {
-    crate::agent_tools::delete_mcp_server_with_sync(&mcp_servers_file_path()?, &id)
+pub(crate) fn delete_mcp_server(
+    id: String,
+    options: Option<crate::agent_tools::ToolOptions>,
+) -> Result<(), String> {
+    crate::agent_tools::with_tools(options, true, || {
+        crate::agent_tools::delete_mcp_server_with_sync(&mcp_servers_file_path()?, &id)
+    })
 }
 
 #[ecpa_macros::ecpa_command]
-pub(crate) fn set_mcp_server_enabled(id: String, enabled: bool) -> Result<McpServer, String> {
-    crate::agent_tools::set_mcp_server_enabled_with_sync(&mcp_servers_file_path()?, &id, enabled)
+pub(crate) fn set_mcp_server_enabled(
+    id: String,
+    enabled: bool,
+    options: Option<crate::agent_tools::ToolOptions>,
+) -> Result<McpServer, String> {
+    crate::agent_tools::with_tools(options, true, || {
+        crate::agent_tools::set_mcp_server_enabled_with_sync(
+            &mcp_servers_file_path()?,
+            &id,
+            enabled,
+        )
+    })
 }
 
 #[ecpa_macros::ecpa_command]
@@ -303,13 +323,16 @@ pub(crate) fn set_mcp_server_client_enabled(
     id: String,
     client: String,
     enabled: bool,
+    options: Option<crate::agent_tools::ToolOptions>,
 ) -> Result<McpServer, String> {
-    crate::agent_tools::set_mcp_server_client_enabled_with_sync(
-        &mcp_servers_file_path()?,
-        &id,
-        &client,
-        enabled,
-    )
+    crate::agent_tools::with_tools(options, true, || {
+        crate::agent_tools::set_mcp_server_client_enabled_with_sync(
+            &mcp_servers_file_path()?,
+            &id,
+            &client,
+            enabled,
+        )
+    })
 }
 
 #[ecpa_macros::ecpa_command]
@@ -317,13 +340,16 @@ pub(crate) fn resolve_mcp_sync_conflict(
     id: String,
     client: String,
     source: String,
+    options: Option<crate::agent_tools::ToolOptions>,
 ) -> Result<McpServer, String> {
-    crate::agent_tools::resolve_mcp_conflict_with_sync(
-        &mcp_servers_file_path()?,
-        &id,
-        &client,
-        &source,
-    )
+    crate::agent_tools::with_tools(options, true, || {
+        crate::agent_tools::resolve_mcp_conflict_with_sync(
+            &mcp_servers_file_path()?,
+            &id,
+            &client,
+            &source,
+        )
+    })
 }
 
 #[derive(Serialize)]
@@ -518,8 +544,13 @@ pub(crate) fn import_mcp_servers_json_to_path(
 }
 
 #[ecpa_macros::ecpa_command]
-pub(crate) fn import_mcp_servers_json(raw: String) -> Result<ImportResult, String> {
-    import_mcp_servers_json_to_path(&mcp_servers_file_path()?, raw)
+pub(crate) fn import_mcp_servers_json(
+    raw: String,
+    options: Option<crate::agent_tools::ToolOptions>,
+) -> Result<ImportResult, String> {
+    crate::agent_tools::with_tools(options, true, || {
+        import_mcp_servers_json_to_path(&mcp_servers_file_path()?, raw)
+    })
 }
 
 #[ecpa_macros::ecpa_command]
@@ -573,13 +604,18 @@ pub(crate) fn sync_mcp_server_to_openclaw_config(
 }
 
 #[ecpa_macros::ecpa_command]
-pub(crate) fn sync_mcp_server_to_openclaw(id: String) -> Result<String, String> {
-    let server = read_servers_from_path(&mcp_servers_file_path()?)?
-        .into_iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| format!("MCP server with id '{id}' not found"))?;
-    let home = home_directory().ok_or("Failed to resolve home directory")?;
-    sync_mcp_server_to_openclaw_config(&server, &openclaw_agent_config_path(&home))
+pub(crate) fn sync_mcp_server_to_openclaw(
+    id: String,
+    options: Option<crate::agent_tools::ToolOptions>,
+) -> Result<String, String> {
+    crate::agent_tools::with_tools(options, true, || {
+        let server = read_servers_from_path(&mcp_servers_file_path()?)?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("MCP server with id '{id}' not found"))?;
+        let home = home_directory().ok_or("Failed to resolve home directory")?;
+        sync_mcp_server_to_openclaw_config(&server, &openclaw_agent_config_path(&home))
+    })
 }
 
 #[cfg(test)]

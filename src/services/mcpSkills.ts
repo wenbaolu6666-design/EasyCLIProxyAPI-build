@@ -1,4 +1,17 @@
-import { invoke } from './platform';
+import { invoke as rpc } from './platform';
+import { readAgentConfigDirectories } from './agentConfigDirectories';
+import { readJsonStorage } from './storage';
+
+const invoke = <T>(command: string, args?: Record<string, unknown>) => {
+  const raw = readJsonStorage<unknown>('cpa-gui.agent-executable-paths.v1', {});
+  const executableOverrides = Object.fromEntries(
+    Object.entries(raw && typeof raw === 'object' ? raw : {}).filter(([, value]) => typeof value === 'string' && value.trim()),
+  );
+  return rpc<T>(command, {
+    ...args,
+    options: { configDirectories: readAgentConfigDirectories(), executableOverrides },
+  });
+};
 
 export type McpTransport = 'stdio' | 'sse' | 'http';
 export type SkillSource = 'openclaw' | 'project' | 'workshop' | 'custom';
@@ -7,7 +20,7 @@ export type ImportResult = { added: number; updated: number; skipped: number; er
 export type McpServer = {
   id: string; name: string; transport: McpTransport; command: string | null; args: string[];
   env: Record<string, string>; url: string | null; headers: Record<string, string>;
-  enabled: boolean; description: string | null; clients: Record<string, boolean>;
+  enabled: boolean; description: string | null; clients: Record<string, boolean>; clientNames?: Record<string, string>;
 };
 
 export type SkillEntry = {

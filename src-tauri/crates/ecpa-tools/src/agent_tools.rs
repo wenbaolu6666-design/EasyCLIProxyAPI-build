@@ -8,8 +8,12 @@ use crate::mcp_servers::{
     write_servers_to_path, McpServer,
 };
 use crate::{deduplicate_with, home_directory};
-use ecpa_agents::{agent_config_paths, find_agent_executable};
-use ecpa_core::{core_base_dir, write_bytes_atomically, AgentClient, ALL_AGENT_CLIENTS};
+use ecpa_agents::agent_config_paths;
+mod context;
+use context::{detect_agent_tool_clients, installed, invalidate_config, skill_config};
+pub(crate) use context::{observe, write_config};
+pub(crate) use context::{with_tools, ToolOptions};
+use ecpa_core::{core_base_dir, AgentClient, ALL_AGENT_CLIENTS};
 use ecpa_runtime::sha256_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -157,9 +161,13 @@ fn agent_tool_sync_state_path() -> Result<PathBuf, String> {
 pub(crate) fn load_agent_tool_sync_state() -> Result<AgentToolSyncState, String> {
     let path = agent_tool_sync_state_path()?;
     match fs::read(&path) {
-        Ok(content) => serde_json::from_slice(&content)
-            .map_err(|error| format!("Failed to parse {}: {error}", path.display())),
+        Ok(content) => {
+            observe(&path, Some(&content));
+            serde_json::from_slice(&content)
+                .map_err(|error| format!("Failed to parse {}: {error}", path.display()))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            observe(&path, None);
             Ok(AgentToolSyncState::default())
         }
         Err(error) => Err(format!("Failed to read {}: {error}", path.display())),
@@ -173,7 +181,7 @@ pub(crate) fn write_agent_tool_sync_state(state: &AgentToolSyncState) -> Result<
             .map_err(|error| format!("Failed to create directory {}: {error}", parent.display()))?;
     }
     let content = serde_json::to_vec_pretty(state).map_err(|error| error.to_string())?;
-    write_bytes_atomically(&path, &content)
+    write_config(&path, &content)
 }
 
 const EXTRA_CLIENTS: [(&str, &str); 1] = [("gemini-cli", "Gemini CLI")];
@@ -434,14 +442,20 @@ fn find_skill_bool_key<'a>(
     })
 }
 
-pub(crate) fn detect_agent_tool_clients() -> Result<Vec<AgentToolClient>, String> {
+fn probe_clients() -> Result<Vec<AgentToolClient>, String> {
     let home = home_directory().ok_or("Failed to resolve home directory")?;
     let mut clients = Vec::new();
     for id in client_ids() {
         let Some(name) = client_name(id) else {
             continue;
         };
-        let paths = client_config_paths(&home, id);
+        if !client_supports_mcp(id) && !client_supports_skills(id) {
+            continue;
+        }
+        let mut paths = client_config_paths(&home, id);
+        if id == "antigravity-cli" {
+            paths.push(home.join(".gemini/antigravity-cli/settings.json"));
+        }
         let existing: Vec<PathBuf> = paths
             .iter()
             .filter(|path| path.is_file())
@@ -450,13 +464,7 @@ pub(crate) fn detect_agent_tool_clients() -> Result<Vec<AgentToolClient>, String
         if existing.is_empty() {
             continue;
         }
-        let installed = if id == "gemini-cli" {
-            true
-        } else if let Ok(client) = AgentClient::parse(id) {
-            find_agent_executable(client, &home).is_some() || !existing.is_empty()
-        } else {
-            false
-        };
+        let installed = installed(&home, id);
         if !installed {
             continue;
         }
@@ -465,10 +473,10 @@ pub(crate) fn detect_agent_tool_clients() -> Result<Vec<AgentToolClient>, String
             name: name.to_string(),
             installed,
             detected: true,
-            config_paths: existing
-                .iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect(),
+            // Only read from the same MCP file that mutations will update.
+            config_paths: vec![client_config_path(&home, id)?
+                .to_string_lossy()
+                .into_owned()],
             mcp_supported: client_supports_mcp(id),
             skill_supported: client_supports_skills(id),
             skills_path: client_skills_path(&home, id)
@@ -538,19 +546,25 @@ fn read_json_value(path: &Path) -> Result<Value, String> {
     }
     serde_json::from_str(&content)
         .or_else(|_| json5::from_str(&content))
-        .map_err(|error| format!("Corrupt JSON configuration {}: {error}", path.display()))
+        .map_err(|_| format!("Corrupt JSON configuration {}", path.display()))
 }
 
 fn write_json_value(path: &Path, value: &Value) -> Result<(), String> {
     ensure_parent(path)?;
     let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
-    write_bytes_atomically(path, &bytes)
+    write_config(path, &bytes)
 }
 
 fn read_optional_text(path: &Path) -> Result<String, String> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(text) => {
+            observe(path, Some(text.as_bytes()));
+            Ok(text)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            observe(path, None);
+            Ok(String::new())
+        }
         Err(error) => Err(format!("Failed to read {}: {error}", path.display())),
     }
 }
@@ -729,10 +743,9 @@ fn mcp_key(server: &McpServer) -> String {
 
 fn parse_mcp_file(client: &str, path: &Path) -> Result<Vec<McpServer>, String> {
     let root = if client == "codex" {
-        let content = fs::read_to_string(path)
-            .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-        let value: toml::Value = toml::from_str(&content)
-            .map_err(|error| format!("Corrupt Codex config.toml: {error}"))?;
+        let content = read_optional_text(path)?;
+        let value: toml::Value = toml::from_str(content.trim_start_matches('\u{feff}'))
+            .map_err(|_| "Corrupt Codex config.toml. Check the TOML syntax.")?;
         serde_json::to_value(value).map_err(|error| error.to_string())?
     } else {
         read_json_value(path)?
@@ -783,6 +796,9 @@ pub(crate) fn detect_agent_tools_with_cache(
         if client.mcp_supported {
             for config_path in &client.config_paths {
                 let path = PathBuf::from(config_path);
+                if !path.is_file() {
+                    continue;
+                }
                 match parse_mcp_file(&client.id, &path) {
                     Ok(servers) => {
                         for server in servers {
@@ -818,9 +834,18 @@ pub(crate) fn detect_agent_tools_with_cache(
                     else {
                         continue;
                     };
-                    let enabled =
-                        agent_skill_enabled(&client.id, &entry.path, &entry.name, &entry.id)
-                            .unwrap_or(entry.enabled);
+                    let enabled = match agent_skill_enabled(
+                        &client.id,
+                        &entry.path,
+                        &entry.name,
+                        &entry.id,
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            errors.push(format!("{}: {error}", client.name));
+                            break;
+                        }
+                    };
                     skills.push(DetectedSkill {
                         key: hash.clone(),
                         client: client.id.clone(),
@@ -890,37 +915,35 @@ fn agent_skill_enabled_at_home(
             if !path.is_file() {
                 return Ok(true);
             }
-            let content = fs::read_to_string(&path)
-                .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-            let document: toml::Value = toml::from_str(&content)
-                .map_err(|error| format!("Corrupt Codex config.toml: {error}"))?;
+            let document = skill_config(&path, true)?;
             let mut enabled = true;
             if let Some(configs) = document
                 .get("skills")
                 .and_then(|value| value.get("config"))
-                .and_then(toml::Value::as_array)
+                .and_then(Value::as_array)
             {
                 let selector = portable_path_string(Path::new(skill_path));
                 for config in configs {
-                    let path_matches = config
-                        .get("path")
-                        .and_then(toml::Value::as_str)
-                        .is_some_and(|value| {
-                            let value = portable_path_string(Path::new(value));
-                            if cfg!(windows) {
-                                value.eq_ignore_ascii_case(&selector)
-                            } else {
-                                value == selector
-                            }
-                        });
+                    let path_matches =
+                        config
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| {
+                                let value = portable_path_string(Path::new(value));
+                                if cfg!(windows) {
+                                    value.eq_ignore_ascii_case(&selector)
+                                } else {
+                                    value == selector
+                                }
+                            });
                     let name_matches = config
                         .get("name")
-                        .and_then(toml::Value::as_str)
+                        .and_then(Value::as_str)
                         .is_some_and(|value| value.eq_ignore_ascii_case(skill_name));
                     if path_matches || name_matches {
                         enabled = config
                             .get("enabled")
-                            .and_then(toml::Value::as_bool)
+                            .and_then(Value::as_bool)
                             .unwrap_or(true);
                     }
                 }
@@ -932,7 +955,7 @@ fn agent_skill_enabled_at_home(
             if !path.is_file() {
                 return Ok(true);
             }
-            let root = read_json_value(&path)?;
+            let root = skill_config(&path, false)?;
             Ok(root
                 .get("skills")
                 .and_then(|value| value.get("entries"))
@@ -1272,6 +1295,7 @@ pub(crate) fn save_mcp_server_with_sync(
         .cloned();
     let home = home_directory().ok_or("Failed to resolve home directory")?;
     let mut sync_state = load_agent_tool_sync_state()?;
+    let mut absent = HashSet::new();
 
     if let Some(ref prev) = previous {
         normalized.client_names = prev.client_names.clone();
@@ -1282,6 +1306,7 @@ pub(crate) fn save_mcp_server_with_sync(
             let removed = !normalized.clients.contains_key(client);
             let renamed = prev.agent_name(client) != normalized.agent_name(client);
             if removed || renamed {
+                validate_mcp_client(client)?;
                 preflight_mcp_client_removal_at_home(&home, prev, client, &sync_state)?;
             }
         }
@@ -1308,6 +1333,14 @@ pub(crate) fn save_mcp_server_with_sync(
 
     for (client, client_enabled) in &normalized.clients {
         let effective = normalized.enabled && *client_enabled;
+        if !effective
+            && mcp_client_state(&home, client, normalized.agent_name(client))?
+                .0
+                .is_none()
+        {
+            absent.insert(client.clone());
+            continue;
+        }
         sync_mcp_server_for_client_at_home(&home, &normalized, client, effective)?;
     }
     if let Some(ref prev) = previous {
@@ -1333,6 +1366,10 @@ pub(crate) fn save_mcp_server_with_sync(
     write_servers_to_path(path, &servers)?;
     for (client, client_enabled) in &normalized.clients {
         let effective = normalized.enabled && *client_enabled;
+        if absent.contains(client) {
+            record_absent_mcp(&mut sync_state, &normalized, client);
+            continue;
+        }
         record_mcp_snapshot(
             &mut sync_state,
             &normalized.id,
@@ -1354,6 +1391,7 @@ pub(crate) fn delete_mcp_server_with_sync(path: &Path, id: &str) -> Result<(), S
     let server = servers[pos].clone();
     let home = home_directory().ok_or("Failed to resolve home directory")?;
     let mut sync_state = load_agent_tool_sync_state()?;
+    validate_mcp_clients(server.clients.keys().map(String::as_str))?;
     for client in server.clients.keys() {
         preflight_mcp_client_removal_at_home(&home, &server, client, &sync_state)?;
     }
@@ -1372,28 +1410,12 @@ pub(crate) fn set_mcp_server_enabled_with_sync(
     id: &str,
     enabled: bool,
 ) -> Result<McpServer, String> {
-    let mut servers = read_servers_from_path(path)?;
-    let pos = servers
-        .iter()
-        .position(|existing| existing.id == id)
+    let mut updated = read_servers_from_path(path)?
+        .into_iter()
+        .find(|s| s.id == id)
         .ok_or_else(|| format!("MCP server with id '{id}' not found"))?;
-    let mut updated = servers[pos].clone();
     updated.enabled = enabled;
-    let home = home_directory().ok_or("Failed to resolve home directory")?;
-    let mut sync_state = load_agent_tool_sync_state()?;
-    for (client, client_enabled) in &updated.clients {
-        let effective = updated.enabled && *client_enabled;
-        preflight_mcp_client_write_at_home(&home, &updated, client, effective, &sync_state)?;
-    }
-    for (client, client_enabled) in &updated.clients {
-        let effective = updated.enabled && *client_enabled;
-        sync_mcp_server_for_client_at_home(&home, &updated, client, effective)?;
-        record_mcp_snapshot(&mut sync_state, &updated.id, client, &updated, effective);
-    }
-    servers[pos] = updated.clone();
-    write_servers_to_path(path, &servers)?;
-    write_agent_tool_sync_state(&sync_state)?;
-    Ok(updated)
+    save_mcp_server_with_sync(path, updated)
 }
 
 pub(crate) fn set_mcp_server_client_enabled_with_sync(
@@ -1409,13 +1431,26 @@ pub(crate) fn set_mcp_server_client_enabled_with_sync(
         .position(|existing| existing.id == id)
         .ok_or_else(|| format!("MCP server with id '{id}' not found"))?;
     let mut updated = servers[pos].clone();
-    updated.clients.insert(client.to_string(), enabled);
+    set_client_enabled_preserving_others(
+        &mut updated.enabled,
+        &mut updated.clients,
+        client,
+        enabled,
+    );
     let effective = updated.enabled && enabled;
     let home = home_directory().ok_or("Failed to resolve home directory")?;
     let mut sync_state = load_agent_tool_sync_state()?;
     preflight_mcp_client_write_at_home(&home, &updated, client, effective, &sync_state)?;
-    sync_mcp_server_for_client_at_home(&home, &updated, client, effective)?;
-    record_mcp_snapshot(&mut sync_state, &updated.id, client, &updated, effective);
+    if !effective
+        && mcp_client_state(&home, client, updated.agent_name(client))?
+            .0
+            .is_none()
+    {
+        record_absent_mcp(&mut sync_state, &updated, client);
+    } else {
+        sync_mcp_server_for_client_at_home(&home, &updated, client, effective)?;
+        record_mcp_snapshot(&mut sync_state, &updated.id, client, &updated, effective);
+    }
     servers[pos] = updated.clone();
     write_servers_to_path(path, &servers)?;
     write_agent_tool_sync_state(&sync_state)?;
@@ -1436,6 +1471,9 @@ fn resolve_mcp_conflict_at_home(
         .position(|existing| existing.id == id)
         .ok_or_else(|| format!("MCP server with id '{id}' not found"))?;
     let mut server = servers[pos].clone();
+    if !server.clients.contains_key(client) {
+        return Err("Unknown MCP binding".into());
+    }
     match source {
         "center" => {
             let client_enabled = server.clients.get(client).copied().unwrap_or(true);
@@ -2193,6 +2231,9 @@ fn apply_skill_client_sync_at_home(
         }
     }
 
+    if client_has_native_skill_enabled(client) {
+        invalidate_config(&client_config_path(home, client)?);
+    }
     let center_hash = skill_tree_hash_cached(&source_canonical.to_string_lossy(), &mut hash_cache)
         .or_else(|| skill_content_hash(&source_canonical.to_string_lossy()))
         .ok_or_else(|| format!("Failed to hash skill {}", source_canonical.display()))?;
@@ -2253,6 +2294,9 @@ fn resolve_skill_conflict_at_home(
         .unwrap_or_else(|| source_canonical.to_string_lossy().into_owned());
     let mut global_enabled = skill_states.get(&state_key).copied().unwrap_or(true);
     let mut clients = skill_targets.get(&target_key).cloned().unwrap_or_default();
+    if !clients.contains_key(client) {
+        return Err("Unknown skill binding".into());
+    }
 
     match source {
         "center" => {
@@ -2386,9 +2430,14 @@ fn sync_skills_at_home(
 
     for source_key in existing_center_keys {
         let source_path = PathBuf::from(&source_key);
-        let source_canonical = match fs::canonicalize(&source_path) {
-            Ok(path) => path,
-            Err(_) => continue,
+        let source_canonical = match crate::agent_skills::resolve_skill_file(&source_key) {
+            Ok((path, _, _)) => path,
+            Err(error) => {
+                if source_path.exists() {
+                    result.errors.push(error);
+                }
+                continue;
+            }
         };
 
         let center_hash =
@@ -2727,16 +2776,20 @@ fn sync_skills_at_home(
         return;
     }
 
-    let mut hash_to_center_key: HashMap<String, String> = HashMap::new();
+    let mut hash_to_center_key: HashMap<(String, String), String> = HashMap::new();
+    let folder = |path: &str| {
+        Path::new(path)
+            .parent()
+            .and_then(Path::file_name)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
     for source_key in skill_targets.keys() {
-        let hash = center_hashes
-            .get(source_key)
-            .cloned()
-            .or_else(|| skill_tree_hash_cached(source_key, hash_cache))
-            .or_else(|| skill_content_hash(source_key));
+        let hash = center_hashes.get(source_key).cloned();
         if let Some(hash) = hash {
             hash_to_center_key
-                .entry(hash)
+                .entry((folder(source_key), hash))
                 .or_insert_with(|| source_key.clone());
         }
     }
@@ -2755,7 +2808,7 @@ fn sync_skills_at_home(
         }
 
         let center_key = hash_to_center_key
-            .entry(skill.hash.clone())
+            .entry((folder(&skill.path), skill.hash.clone()))
             .or_insert_with(|| skill.path.clone())
             .clone();
         let center_path = PathBuf::from(&center_key);
@@ -2915,7 +2968,7 @@ fn sync_codex_mcp(path: &Path, server: &McpServer, enabled: bool) -> Result<(), 
     let existing = read_optional_text(path)?;
     let mut document = existing
         .parse::<toml_edit::DocumentMut>()
-        .map_err(|error| format!("Corrupt Codex config.toml: {error}"))?;
+        .map_err(|_| "Corrupt Codex config.toml. Check the TOML syntax.")?;
     if server.transport == "sse" {
         return Err("Codex requires Streamable HTTP or stdio".into());
     }
@@ -2966,7 +3019,7 @@ fn sync_codex_mcp(path: &Path, server: &McpServer, enabled: bool) -> Result<(), 
         _ => return Err(format!("Unsupported MCP transport: {}", server.transport)),
     }
     entry["enabled"] = toml_edit::value(enabled);
-    write_bytes_atomically(path, document.to_string().as_bytes())
+    write_config(path, document.to_string().as_bytes())
 }
 
 fn opencode_mcp_entry(server: &McpServer, enabled: bool) -> Value {
@@ -3150,6 +3203,7 @@ fn sync_mcp_server_for_client_at_home(
         return Err(format!("MCP synchronization is not supported for {client}"));
     }
     let path = client_config_path(home, client)?;
+    invalidate_config(&path);
     let mut local = server.clone();
     local.name = server.agent_name(client).to_owned();
     let server = &local;
@@ -3174,14 +3228,14 @@ fn remove_mcp_server_from_client_at_home(
         let existing = read_optional_text(&path)?;
         let mut document = existing
             .parse::<toml_edit::DocumentMut>()
-            .map_err(|error| format!("Corrupt Codex config.toml: {error}"))?;
+            .map_err(|_| "Corrupt Codex config.toml. Check the TOML syntax.")?;
         if let Some(servers) = document
             .get_mut("mcp_servers")
             .and_then(toml_edit::Item::as_table_mut)
         {
             servers.remove(name);
         }
-        write_bytes_atomically(&path, document.to_string().as_bytes())
+        write_config(&path, document.to_string().as_bytes())
     } else {
         let mut root = read_json_value(&path)?;
         if client == "gemini-cli" {
@@ -3386,14 +3440,10 @@ fn sync_codex_skill_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     ensure_parent(path)?;
-    let existing = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(format!("Failed to read {}: {error}", path.display())),
-    };
+    let existing = read_optional_text(path)?;
     let mut document = existing
         .parse::<toml_edit::DocumentMut>()
-        .map_err(|error| format!("Corrupt Codex config.toml: {error}"))?;
+        .map_err(|_| "Corrupt Codex config.toml. Check the TOML syntax.")?;
     let skills = document
         .entry("skills")
         .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
@@ -3436,28 +3486,35 @@ fn sync_codex_skill_enabled(
         config["enabled"] = toml_edit::value(enabled);
         configs.push(config);
     }
-    write_bytes_atomically(path, document.to_string().as_bytes())
+    write_config(path, document.to_string().as_bytes())
 }
 
 #[ecpa_macros::ecpa_command]
-pub(crate) fn list_agent_tool_clients_command() -> Result<Vec<AgentToolClient>, String> {
-    detect_agent_tool_clients()
+pub(crate) fn list_agent_tool_clients_command(
+    options: Option<ToolOptions>,
+) -> Result<Vec<AgentToolClient>, String> {
+    with_tools(options, false, || detect_agent_tool_clients())
 }
 
 #[ecpa_macros::ecpa_command]
-pub(crate) fn detect_agent_tools_command() -> Result<AgentToolDetection, String> {
-    detect_agent_tools()
+pub(crate) fn detect_agent_tools_command(
+    options: Option<ToolOptions>,
+) -> Result<AgentToolDetection, String> {
+    with_tools(options, false, || detect_agent_tools())
 }
 
 #[ecpa_macros::ecpa_command]
-pub(crate) fn auto_import_agent_tools_command() -> Result<AgentToolImportResult, String> {
-    auto_import_agent_tools()
+pub(crate) fn auto_import_agent_tools_command(
+    options: Option<ToolOptions>,
+) -> Result<AgentToolImportResult, String> {
+    with_tools(options, true, || auto_import_agent_tools())
 }
 
 #[ecpa_macros::ecpa_command]
-pub(crate) fn get_agent_tool_sync_conflicts_command() -> Result<Vec<AgentToolSyncConflict>, String>
-{
-    get_agent_tool_sync_conflicts()
+pub(crate) fn get_agent_tool_sync_conflicts_command(
+    options: Option<ToolOptions>,
+) -> Result<Vec<AgentToolSyncConflict>, String> {
+    with_tools(options, false, || get_agent_tool_sync_conflicts())
 }
 
 #[cfg(test)]

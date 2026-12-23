@@ -244,3 +244,156 @@ fn replacing_a_managed_copy_preserves_nested_runtime_files() {
         "keep"
     );
 }
+
+#[test]
+fn writer_rolls_back_partial_writes_and_never_overwrites_concurrent_edits() {
+    let temp = TempDir::new("rollback");
+    let a = temp.path().join("first.json");
+    let b = temp.path().join("second.json");
+    write(&a, "unchanged");
+    write(&b, "before");
+    let err = with_tools(None, true, || {
+        let _ = read_optional_text(&a)?;
+        let _ = read_optional_text(&b)?;
+        write_config(&a, b"updated")?;
+        write(&b, "external");
+        write_config(&b, b"must not win")
+    })
+    .unwrap_err();
+    assert!(err.contains("changed during sync"));
+    assert_eq!(fs::read_to_string(a).unwrap(), "unchanged");
+    assert_eq!(fs::read_to_string(b).unwrap(), "external");
+}
+
+#[test]
+fn detection_uses_real_overrides_and_honors_config_directory_scope() {
+    let temp = crate::test_support::TempHomeGuard::new("detected");
+    let home = temp.home();
+    let dir = home.join("custom-codex");
+    let config = dir.join("config.toml");
+    let exe = home.join("tools/codex.exe");
+    write(&exe, "fixture only");
+    write(&config, "[mcp_servers.test]\ncommand='tool'\n");
+    let options = serde_json::from_value(json!({
+        "configDirectories": { "codex":dir },
+        "executableOverrides": { "codex":exe }
+    }))
+    .unwrap();
+    let result = detect_agent_tools_command(Some(options)).unwrap();
+    let found = result
+        .mcp_servers
+        .iter()
+        .find(|item| item.client == "codex")
+        .unwrap();
+    assert_eq!(found.server.name, "test");
+    assert_eq!(Path::new(&found.config_path), config);
+    assert!(!home.join(".codex/config.toml").exists());
+    assert!(detect_agent_tools_command(None)
+        .unwrap()
+        .clients
+        .iter()
+        .all(|c| c.id != "codex"));
+}
+
+#[test]
+fn repeated_detect_preserves_all_shared_skill_bindings() {
+    let temp = crate::test_support::TempHomeGuard::new("shared_search");
+    let home = temp.home();
+    let path = home.join(".agents/skills/shared/SKILL.md");
+    write(&path, "# Shared");
+    let path = fs::canonicalize(path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let exe = home.join("tools/fixture.exe");
+    write(&exe, "not launched");
+    write(&home.join(".gemini/config/mcp_config.json"), "{}");
+    write(&home.join(".codex/config.toml"), "model = 'local'\n");
+    let mut state = AgentToolSyncState::default();
+    let mut states = BTreeMap::new();
+    let mut targets = BTreeMap::new();
+    for pass in 0..2 {
+        let options = serde_json::from_value(json!({
+            "executableOverrides":{"codex":exe, "antigravity-cli":exe}
+        }))
+        .unwrap();
+        let detection = detect_agent_tools_command(Some(options)).unwrap();
+        let mut report = AgentToolImportResult::default();
+        sync_skills_at_home(
+            home,
+            &detection.clients,
+            detection.skills,
+            &mut states,
+            &mut targets,
+            &mut state,
+            &mut HashMap::new(),
+            &mut report,
+            false,
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.conflicts.is_empty());
+        assert_eq!(targets[&path].len(), 2);
+        if pass > 0 {
+            assert_eq!(report.updated, 0);
+        }
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# Shared");
+    assert!(!home.join(".codex/skills/shared").exists());
+    assert!(!home.join(".gemini/config/skills/shared").exists());
+}
+
+#[test]
+fn concurrent_edits_in_two_agents_require_explicit_resolution() {
+    let temp = TempDir::new("conflicts");
+    let home = temp.path();
+    let ids = ["codex", "zcode"];
+    let a = client_config_path(home, "codex").unwrap();
+    let b = client_config_path(home, "zcode").unwrap();
+    let path = home.join("center.json");
+    write(&a, "[mcp_servers.dev]\ncommand='original'\n");
+    write(&b, r#"{"mcp":{"servers":{"dev":{"command":"original"}}}}"#);
+    let (mut servers, mut state) = (Vec::new(), AgentToolSyncState::default());
+    sync(home, &ids, &mut servers, &mut state);
+    write(&a, "[mcp_servers.dev]\ncommand='a'\n");
+    write(&b, r#"{"mcp":{"servers":{"dev":{"command":"b"}}}}"#);
+    let report = sync(home, &ids, &mut servers, &mut state);
+    assert_eq!(report.conflicts.len(), 2);
+    assert_eq!(servers[0].command.as_deref(), Some("original"));
+    assert_eq!(
+        parse_mcp_file("codex", &a).unwrap()[0].command.as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        parse_mcp_file("zcode", &b).unwrap()[0].command.as_deref(),
+        Some("b")
+    );
+    write_servers_to_path(&path, &servers).unwrap();
+    let id = servers[0].id.clone();
+    resolve_mcp_conflict_at_home(home, &path, &mut state, &id, "codex", "agent").unwrap();
+    resolve_mcp_conflict_at_home(home, &path, &mut state, &id, "zcode", "center").unwrap();
+    let mut servers = read_servers_from_path(&path).unwrap();
+    assert_eq!(servers[0].command.as_deref(), Some("a"));
+    assert_eq!(
+        parse_mcp_file("zcode", &b).unwrap()[0].command.as_deref(),
+        Some("a")
+    );
+    assert_eq!(sync(home, &ids, &mut servers, &mut state).updated, 0);
+}
+
+#[test]
+fn malformed_config_or_missing_skill_document_cannot_replace_valid_data() {
+    let temp = TempDir::new("malformed");
+    let home = temp.path();
+    let config = home.join("config.json");
+    write(&config, r#"{"mcp":{"servers":"wrong"}}"#);
+    assert!(parse_mcp_file("zcode", &config).is_err());
+    let old = home.join("original");
+    let incomplete = home.join("copy");
+    write(&old.join("SKILL.md"), "preserve");
+    write(&incomplete.join("script.txt"), "no document");
+    assert!(replace_dir_safely(&incomplete, &old, false).is_err());
+    assert_eq!(
+        fs::read_to_string(old.join("SKILL.md")).unwrap(),
+        "preserve"
+    );
+}

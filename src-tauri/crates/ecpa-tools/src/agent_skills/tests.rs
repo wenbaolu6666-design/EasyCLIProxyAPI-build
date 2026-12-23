@@ -104,7 +104,7 @@ fn set_skill_enabled_openclaw_sync_preserves_keys_and_handles_missing_config() {
     assert!(!config_file.exists());
 
     // Missing config is created automatically
-    set_skill_enabled(skill_file.to_string_lossy().to_string(), true, None).unwrap();
+    set_skill_enabled(skill_file.to_string_lossy().to_string(), true, None, None).unwrap();
     let created: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
     assert_eq!(
         created["skills"]["entries"]["weather-reporter"]["enabled"],
@@ -125,7 +125,8 @@ fn set_skill_enabled_openclaw_sync_preserves_keys_and_handles_missing_config() {
     )
     .unwrap();
 
-    let entry = set_skill_enabled(skill_file.to_string_lossy().to_string(), false, None).unwrap();
+    let entry =
+        set_skill_enabled(skill_file.to_string_lossy().to_string(), false, None, None).unwrap();
     assert!(!entry.enabled && entry.id == "weather-reporter" && entry.source == "openclaw");
     let parsed: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
     assert_eq!(parsed["preserveRoot"], "yes");
@@ -146,12 +147,13 @@ fn set_skill_enabled_openclaw_sync_preserves_keys_and_handles_missing_config() {
         Some(&false)
     );
 
-    let detail = get_skill_detail(skill_file.to_string_lossy().to_string()).unwrap();
+    let detail = get_skill_detail(skill_file.to_string_lossy().to_string(), None).unwrap();
     assert_eq!(detail.entry.name, "Weather Reporter");
     assert!(!detail.entry.enabled);
     assert!(detail.body.contains("# Docs"));
 
-    let entry2 = set_skill_enabled(skill_file.to_string_lossy().to_string(), true, None).unwrap();
+    let entry2 =
+        set_skill_enabled(skill_file.to_string_lossy().to_string(), true, None, None).unwrap();
     assert!(entry2.enabled);
     let parsed2: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
     assert_eq!(
@@ -183,7 +185,8 @@ fn set_skill_enabled_corrupt_config_and_invalid_names_rejected() {
     );
     let corrupt = "{ corrupt : json [[{";
     fs::write(&config_file, corrupt).unwrap();
-    let err = set_skill_enabled(skill_file.to_string_lossy().to_string(), false, None).unwrap_err();
+    let err =
+        set_skill_enabled(skill_file.to_string_lossy().to_string(), false, None, None).unwrap_err();
     assert!(err.contains("Corrupt OpenClaw configuration"));
     assert_eq!(fs::read_to_string(&config_file).unwrap(), corrupt);
 }

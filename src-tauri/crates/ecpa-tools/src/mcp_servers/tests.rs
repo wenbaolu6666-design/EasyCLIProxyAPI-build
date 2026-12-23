@@ -322,12 +322,12 @@ fn sync_command_resolves_home_and_saves() {
     let config_file = guard.home().join(".openclaw/openclaw.json");
     let mut srv = server("mcp-live-test", "live-test", "stdio", Some("echo"));
     srv.args = vec!["hello".into()];
-    let saved = save_mcp_server(srv).unwrap();
+    let saved = save_mcp_server(srv, None).unwrap();
     assert_eq!(
-        PathBuf::from(sync_mcp_server_to_openclaw(saved.id.clone()).unwrap()),
+        PathBuf::from(sync_mcp_server_to_openclaw(saved.id.clone(), None).unwrap()),
         config_file
     );
     let parsed: Value = serde_json::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
     assert_eq!(parsed["mcp"]["servers"]["live-test"]["command"], "echo");
-    let _ = delete_mcp_server(saved.id);
+    let _ = delete_mcp_server(saved.id, None);
 }

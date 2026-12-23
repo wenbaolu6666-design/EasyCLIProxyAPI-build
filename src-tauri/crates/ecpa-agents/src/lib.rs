@@ -24,6 +24,24 @@ pub use configuration::clear_agent_managed_configuration;
 pub(crate) use configuration::*;
 pub(crate) use deepseek_harness::*;
 pub(crate) use deepseek_desktop::*;
+/// Check installation evidence without launching a version probe for every tool change.
+pub fn agent_tool_installed(home: &Path, id: &str) -> bool {
+    match id {
+        "gemini-cli" => find_named_agent_executable(home, &["gemini"]).is_some(),
+        "codex" => agent_lookup_environment_path("CODEX_CLI_PATH").is_some_and(|path| agent_cli_executable(&path))
+            || find_named_agent_executable(home, &["codex"]).is_some()
+            || find_codex_app_installation(home).is_some(),
+        "opencode" => find_opencode_executable(home).is_some() || find_opencode_desktop_application(home).is_some(),
+        #[cfg(windows)]
+        "claude-desktop" => find_claude_desktop_executable(home).is_some() || find_windows_claude_app_id().is_some(),
+        _ => AgentClient::parse(id).is_ok_and(|client| find_agent_executable(client, home).is_some()),
+    }
+}
+
+pub fn with_tool_discovery<T>(home: &Path, run: impl FnOnce() -> T) -> T {
+    with_discovery_context(DiscoveryContext::new(home.to_path_buf()), run)
+}
+
 pub use discovery::{
     agent_config_paths, agent_has_managed_marker, codex_configuration_directory,
     find_agent_executable, find_zcode_desktop_executable, inspect_agent_managed_config,
