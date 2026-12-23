@@ -49,7 +49,7 @@ permissions:
 jobs:
   version:
     name: Resolve app version
-    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'Roomen'
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && inputs.prerelease && inputs.source_sha != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -99,7 +99,33 @@ jobs:
         id: matrix
         env:
           MACOS_RUNNER: ${{ inputs.macos_runner || '' }}
-        run: node scripts/release-matrix.mjs >> "$GITHUB_OUTPUT"
+        run: |
+          node --input-type=module -e "import { fullReleaseMatrix } from './scripts/release-matrix.mjs'; console.log('matrix=' + JSON.stringify({include: fullReleaseMatrix.filter(x => x.os === 'windows' && x.arch === 'amd64')}))" >> "$GITHUB_OUTPUT"
+
+  sync-tests:
+    name: MCP and Skills regression tests (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.prerelease && inputs.source_sha != ''
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mcp-skills-unit-v1
+          workspaces: src-tauri -> target
+          cache-workspace-crates: false
+      - name: Test ecpa-tools with real filesystem fixtures
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p ecpa-tools --lib -- --test-threads=1
+      - name: Check workspace lockfile is current
+        run: git diff --exit-code -- src-tauri/Cargo.lock
 
   frontend:
     name: Build shared frontend
@@ -575,118 +601,4 @@ jobs:
         run: |
           echo "[Download $PACKAGE_NAME]($ARTIFACT_URL) (Headless WebUI, retained for 7 days)." >> "$GITHUB_STEP_SUMMARY"
 
-  publish:
-    name: Publish GitHub release
-    if: >-
-      always()
-      && github.event_name != 'pull_request'
-      && needs.version.result == 'success'
-      && needs.build.result == 'success'
-      && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
-    needs:
-      - version
-      - build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      actions: write
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.source_sha || github.sha }}
-      - uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-          pattern: EasyCLIProxyAPI-*
-          merge-multiple: true
-      - name: Prepare shared release notes
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          set -euo pipefail
-          node scripts/release-notes.mjs \
-            --tag "$RELEASE_TAG" \
-            --output "$RUNNER_TEMP/easycli-release-notes.json" \
-            --body-output "$RUNNER_TEMP/easycli-release-notes.md"
-      - name: Generate portable update manifests
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if ! node scripts/version.mjs "${RELEASE_TAG#v}" >/dev/null 2>&1; then
-            echo "Skipping portable update manifests for non-semver release tag: $RELEASE_TAG"
-            exit 0
-          fi
-          platforms=(windows linux darwin)
-          for platform in "${platforms[@]}"; do
-            node scripts/manifest.mjs \
-              --directory artifacts \
-              --platform "$platform" \
-              --repository "${{ github.repository }}" \
-              --gitcode-repository "${{ vars.GITCODE_GUI_REPOSITORY }}" \
-              --tag "$RELEASE_TAG" \
-              --version "${{ needs.version.outputs.version }}" \
-              --release-notes "$RUNNER_TEMP/easycli-release-notes.json"
-          done
-      - name: Publish release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
-          MANUAL_PRERELEASE: ${{ inputs.prerelease }}
-          TARGET_SHA: ${{ inputs.source_sha || github.sha }}
-          FROM_TAG_PUSH: ${{ inputs.from_tag_push == true }}
-        run: |
-          set -euo pipefail
-
-          target_sha="${TARGET_SHA:-$GITHUB_SHA}"
-
-          if node scripts/version.mjs "${RELEASE_TAG#v}" >/dev/null 2>&1; then
-            case "$RELEASE_TAG" in
-              v*) ;;
-              *) RELEASE_TAG="v$RELEASE_TAG" ;;
-            esac
-          fi
-
-          prerelease="$MANUAL_PRERELEASE"
-          release_args=(--title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/easycli-release-notes.md")
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            if [[ "$RELEASE_TAG" == *-* ]]; then
-              prerelease=true
-            elif ! node scripts/version.mjs "${RELEASE_TAG#v}" >/dev/null 2>&1; then
-              prerelease=true
-            else
-              prerelease=false
-            fi
-          else
-            release_args+=(--target "$target_sha")
-          fi
-          if [[ "$prerelease" == "true" ]]; then
-            release_args+=(--prerelease)
-          fi
-
-          if [[ "$GITHUB_REF_TYPE" != "tag" && "${FROM_TAG_PUSH:-false}" != "true" ]]; then
-            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$RELEASE_TAG" \
-              -f sha="$target_sha" -F force=true 2>/dev/null || true
-          fi
-
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" artifacts/* --clobber
-            edit_args=(--title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/easycli-release-notes.md")
-            if [[ "$prerelease" == "true" ]]; then
-              edit_args+=(--prerelease)
-            fi
-            gh release edit "$RELEASE_TAG" "${edit_args[@]}"
-          else
-            gh release create "$RELEASE_TAG" "${release_args[@]}" artifacts/*
-          fi
-      - name: Prune superseded CI caches
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: node scripts/prune-ci-caches.mjs
+  # Internal verification only. No publishing, signing or tag creation.
