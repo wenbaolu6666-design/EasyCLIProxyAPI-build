@@ -123,6 +123,15 @@ async function main() {
   const ids=(await rpc('list_agent_tool_clients_command')).map(c=>c.id).sort();
   assert.deepEqual(ids,['antigravity-cli','codex','zcode']);
   pass('detected installed targets, ignored leftover OpenClaw settings',ids);
+  const scopeLabels = await page.locator('.mcp-agent-scope-tabs button').allInnerTexts();
+  for (const label of ['ECPA 中心','Antigravity CLI','Codex','ZCode']) assert.ok(scopeLabels.includes(label),label+' scope missing');
+  const centerScope = page.locator('.mcp-agent-scope-tabs').getByRole('radio',{name:'ECPA 中心',exact:true});
+  const codexScope = page.locator('.mcp-agent-scope-tabs').getByRole('radio',{name:'Codex',exact:true});
+  assert.equal(await centerScope.getAttribute('aria-checked'),'true');
+  await codexScope.click();
+  assert.match(await page.locator('.mcp-agent-scope-hint').innerText(),/当前单独管理 Codex/);
+  await centerScope.click();
+  pass('agent scope selector exposes center and every detected agent',scopeLabels);
   assert.ok(!fs.existsSync(center));
   assert.deepEqual([codex,agy,zcode,agySettings].map(read),agentBefore);
   pass('opening page is read-only');
@@ -236,6 +245,9 @@ async function main() {
   await runSync();
   pass('malformed client is isolated, reported and recoverable without data loss');
   await page.locator('#mcp-subpage-tab-skills').click();
+  const skillScopeLabels = await page.locator('.mcp-agent-scope-tabs button').allInnerTexts();
+  for (const label of ['ECPA 中心','Antigravity CLI','Codex','ZCode']) assert.ok(skillScopeLabels.includes(label),label+' skill scope missing');
+  pass('agent scope selector is available for MCP and Skills',skillScopeLabels);
   await page.locator('.skills-toolbar input[type=search]').fill('Sync demo');
   await page.locator('.skill-card-select').first().click();
   await page.locator('.skill-detail-panel .mcp-markdown-prose').waitFor();
@@ -272,7 +284,7 @@ async function main() {
   await page.locator('#mcp-subpage-tab-servers').click();
   await selectServer('documents');
   await snap('05-narrow');
-  for (const selector of ['.mcp-skills-page','.mcp-servers-container','.mcp-detail-panel','.mcp-agent-targets']) {
+  for (const selector of ['.mcp-skills-page','.mcp-agent-scope-bar','.mcp-servers-container','.mcp-detail-panel','.mcp-agent-targets']) {
     const dimensions = await page.locator(selector).first().evaluate(el=>[el.clientWidth,el.scrollWidth]);
     assert.ok(dimensions[1] <= dimensions[0]+2,selector+' overflowed: '+dimensions);
   }
@@ -284,6 +296,26 @@ async function main() {
   assert.equal((await rpc('list_mcp_servers')).length,5);
   assert.equal(await page.locator('.mcp-server-row-button').count(),5);
   pass('real desktop reload persists the center');
+  const codexBeforeScope = read(codex);
+  const agyBeforeScope = read(agy);
+  await page.locator('.mcp-agent-scope-tabs').getByRole('radio',{name:'ZCode',exact:true}).click();
+  await page.locator('.mcp-agent-scope-hint',{hasText:'当前单独管理 ZCode'}).waitFor();
+  const chartRow = page.locator('.mcp-server-row-button').filter({has:page.locator('.mcp-server-name',{hasText:/^chart$/})});
+  assert.equal(await chartRow.locator('.mcp-agent-badge[data-agent-id="zcode"]').count(),1);
+  const chartSwitch = chartRow.getByRole('switch');
+  assert.equal(await chartSwitch.isChecked(),true);
+  await snap('06-agent-scope');
+  await chartSwitch.click();
+  await idle();
+  await until(async()=>!(await chartSwitch.isChecked()),'chart off for ZCode',7000);
+  assert.equal(json(zcode).mcp.servers.chart.enabled,false);
+  assert.equal(read(codex),codexBeforeScope);
+  assert.equal(read(agy),agyBeforeScope);
+  await chartSwitch.click();
+  await idle();
+  await until(async()=>await chartSwitch.isChecked(),'chart on for ZCode',7000);
+  assert.equal(json(zcode).mcp.servers.chart.enabled,true);
+  pass('per-agent scope updates only the selected agent from the list');
 }
 main().catch(async error=>{
   console.error(error);
