@@ -239,6 +239,12 @@ async function main() {
   await page.locator('.skills-toolbar input[type=search]').fill('Sync demo');
   await page.locator('.skill-card-select').first().click();
   await page.locator('.skill-detail-panel .mcp-markdown-prose').waitFor();
+  await page.waitForFunction(() => {
+    const panel = document.querySelector('.skill-detail-panel');
+    if (!panel) return false;
+    const rect = panel.getBoundingClientRect();
+    return rect.width > 0 && rect.left >= -1 && rect.right <= window.innerWidth + 1;
+  });
   await snap('04-skills');
   await page.locator('.skill-detail-panel').getByRole('switch',{name:'Antigravity CLI',exact:true}).click();
   await idle();
