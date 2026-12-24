@@ -42,6 +42,16 @@
 .mcp-menu-item:disabled { opacity: 0.5; cursor: not-allowed; }
 .mcp-action-notice-wrap { width: 100%; }
 .mcp-nav-bar { gap: 12px; }
+.mcp-agent-scope-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap;
+  padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--primary-color) 20%, var(--border-color));
+  border-radius: var(--radius-lg); background: var(--bg-secondary); box-sizing: border-box;
+}
+.mcp-agent-scope-copy { display: flex; flex-direction: column; gap: 3px; min-width: min(100%, 240px); flex: 1 1 260px; }
+.mcp-agent-scope-title { font-size: 13px; font-weight: 650; color: var(--text-primary); }
+.mcp-agent-scope-hint { font-size: 12px; line-height: 1.45; color: var(--text-tertiary); }
+.mcp-agent-scope-tabs { display: flex; max-width: 100%; overflow-x: auto; padding: 2px; }
+.mcp-agent-scope-tabs > button { flex: 1 0 auto; white-space: nowrap; }
 .mcp-filter-chips, .mcp-detail-actions { gap: 6px; }
 .mcp-filter-chip {
   appearance: none; border: 1px solid var(--border-color); background: var(--bg-card); color: var(--text-secondary);
@@ -119,6 +129,19 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--text-tertiary);
   line-height: 1.4;
 }
+.mcp-agent-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.mcp-agent-badge {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 1px 6px;
+  border: 1px solid var(--border-color); border-radius: var(--radius-full); background: var(--bg-secondary);
+  color: var(--text-tertiary); font-size: 10.5px; line-height: 1.55;
+}
+.mcp-agent-badge.active {
+  border-color: color-mix(in srgb, var(--theme-meter-high) 36%, var(--border-color));
+  background: color-mix(in srgb, var(--theme-meter-high) 12%, var(--bg-card)); color: var(--text-primary);
+}
+.mcp-agent-badge-dot { width: 5px; height: 5px; border-radius: var(--radius-full); background: var(--text-tertiary); opacity: 0.55; flex-shrink: 0; }
+.mcp-agent-badge.active .mcp-agent-badge-dot { background: var(--theme-meter-high); opacity: 1; }
+.mcp-agent-badge--center { border-style: dashed; }
 .mcp-server-row-right, .skill-detail-header-controls { flex-shrink: 0; display: flex; align-items: center; gap: 8px; }
 .mcp-server-row-actions { display: none; align-items: center; gap: 2px; flex-shrink: 0; }
 .mcp-server-row-button:hover .mcp-server-row-actions, .mcp-server-row-button:focus-within .mcp-server-row-actions,
@@ -430,6 +453,8 @@
 }
 @media (max-width: 720px) {
   .mcp-header, .skills-toolbar { flex-direction: column; align-items: stretch; gap: 12px; }
+  .mcp-agent-scope-bar { align-items: stretch; }
+  .mcp-agent-scope-tabs { width: 100%; }
   .mcp-header-actions { justify-content: flex-start; width: 100%; }
   .mcp-sidebar-top { flex-direction: column; align-items: stretch; }
   .mcp-sidebar-top .mcp-search-box { width: 100%; }
