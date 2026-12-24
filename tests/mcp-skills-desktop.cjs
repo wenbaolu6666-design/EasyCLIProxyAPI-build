@@ -123,15 +123,6 @@ async function main() {
   const ids=(await rpc('list_agent_tool_clients_command')).map(c=>c.id).sort();
   assert.deepEqual(ids,['antigravity-cli','codex','zcode']);
   pass('detected installed targets, ignored leftover OpenClaw settings',ids);
-  const scopeValues = await page.locator('.mcp-agent-scope-tabs button').evaluateAll(buttons=>buttons.map(button=>button.dataset.value).sort());
-  assert.deepEqual(scopeValues,['agent:antigravity-cli','agent:codex','agent:zcode','center']);
-  const centerScope = page.locator('.mcp-agent-scope-tabs button[data-value="center"]');
-  const codexScope = page.locator('.mcp-agent-scope-tabs button[data-value="agent:codex"]');
-  assert.equal(await centerScope.getAttribute('aria-checked'),'true');
-  await codexScope.click();
-  assert.match(await page.locator('.mcp-agent-scope-hint').innerText(),/Codex/);
-  await centerScope.click();
-  pass('agent scope selector exposes center and every detected agent',scopeValues);
   assert.ok(!fs.existsSync(center));
   assert.deepEqual([codex,agy,zcode,agySettings].map(read),agentBefore);
   pass('opening page is read-only');
@@ -145,6 +136,15 @@ async function main() {
   assert.equal(skills.length,521);
   assert.deepEqual(skills.find(s=>s.name==='Sync demo').clients,{'antigravity-cli':true,codex:true});
   pass('first sync imports without rewriting clients, merges aliases, includes 521 skills across junctions', {ms:time});
+  const docRow = page.locator('.mcp-server-row-button').filter({has:page.locator('.mcp-server-name',{hasText:/^documents$/})});
+  const docChips = docRow.locator('.mcp-row-agent-chip');
+  assert.equal(await docChips.count(),3);
+  const docChipIds = await docChips.evaluateAll(chips=>chips.map(chip=>chip.dataset.agentId).sort());
+  assert.deepEqual(docChipIds,['antigravity-cli','codex','zcode']);
+  assert.equal(await docRow.locator('.mcp-master-switch').count(),1);
+  assert.equal(await docRow.locator('[data-agent-id="codex"] input').isChecked(),true);
+  assert.equal(await docRow.locator('[data-agent-id="zcode"] input').isChecked(),false);
+  pass('each MCP row exposes separate agent chips and a distinct master switch',docChipIds);
   const stable = [center,codex,agy,zcode,path.join(app,'agent-tool-sync.json')].map(read);
   await runSync();
   assert.deepEqual([center,codex,agy,zcode,path.join(app,'agent-tool-sync.json')].map(read),stable);
@@ -245,9 +245,6 @@ async function main() {
   await runSync();
   pass('malformed client is isolated, reported and recoverable without data loss');
   await page.locator('#mcp-subpage-tab-skills').click();
-  const skillScopeValues = await page.locator('.mcp-agent-scope-tabs button').evaluateAll(buttons=>buttons.map(button=>button.dataset.value).sort());
-  assert.deepEqual(skillScopeValues,['agent:antigravity-cli','agent:codex','agent:zcode','center']);
-  pass('agent scope selector is available for MCP and Skills',skillScopeValues);
   await page.locator('.skills-toolbar input[type=search]').fill('Sync demo');
   await page.locator('.skill-card-select').first().click();
   await page.locator('.skill-detail-panel .mcp-markdown-prose').waitFor();
@@ -284,7 +281,7 @@ async function main() {
   await page.locator('#mcp-subpage-tab-servers').click();
   await selectServer('documents');
   await snap('05-narrow');
-  for (const selector of ['.mcp-skills-page','.mcp-agent-scope-bar','.mcp-servers-container','.mcp-detail-panel','.mcp-agent-targets']) {
+  for (const selector of ['.mcp-skills-page','.mcp-servers-container','.mcp-row-agent-targets','.mcp-detail-panel','.mcp-agent-targets']) {
     const dimensions = await page.locator(selector).first().evaluate(el=>[el.clientWidth,el.scrollWidth]);
     assert.ok(dimensions[1] <= dimensions[0]+2,selector+' overflowed: '+dimensions);
   }
@@ -296,26 +293,25 @@ async function main() {
   assert.equal((await rpc('list_mcp_servers')).length,5);
   assert.equal(await page.locator('.mcp-server-row-button').count(),5);
   pass('real desktop reload persists the center');
-  const codexBeforeScope = read(codex);
-  const agyBeforeScope = read(agy);
-  await page.locator('.mcp-agent-scope-tabs button[data-value="agent:zcode"]').click();
-  await page.locator('.mcp-agent-scope-hint',{hasText:/ZCode/}).waitFor();
+  const codexBeforeChip = read(codex);
+  const agyBeforeChip = read(agy);
   const chartRow = page.locator('.mcp-server-row-button').filter({has:page.locator('.mcp-server-name',{hasText:/^chart$/})});
-  assert.equal(await chartRow.locator('.mcp-agent-badge[data-agent-id="zcode"]').count(),1);
-  const chartSwitch = chartRow.getByRole('switch');
-  assert.equal(await chartSwitch.isChecked(),true);
-  await snap('06-agent-scope');
-  await chartSwitch.click();
+  const zChip = chartRow.locator('.mcp-row-agent-chip[data-agent-id="zcode"]');
+  const zInput = zChip.locator('input[type=checkbox]');
+  assert.equal(await chartRow.locator('.mcp-row-agent-chip').count(),3);
+  assert.equal(await zInput.isChecked(),true);
+  await snap('06-inline-agent-switches');
+  await zChip.click();
   await idle();
-  await until(async()=>!(await chartSwitch.isChecked()),'chart off for ZCode',7000);
+  await until(async()=>!(await zInput.isChecked()),'chart off for ZCode',7000);
   assert.equal(json(zcode).mcp.servers.chart.enabled,false);
-  assert.equal(read(codex),codexBeforeScope);
-  assert.equal(read(agy),agyBeforeScope);
-  await chartSwitch.click();
+  assert.equal(read(codex),codexBeforeChip);
+  assert.equal(read(agy),agyBeforeChip);
+  await zChip.click();
   await idle();
-  await until(async()=>await chartSwitch.isChecked(),'chart on for ZCode',7000);
+  await until(async()=>await zInput.isChecked(),'chart on for ZCode',7000);
   assert.equal(json(zcode).mcp.servers.chart.enabled,true);
-  pass('per-agent scope updates only the selected agent from the list');
+  pass('inline MCP agent chips update only the selected agent');
 }
 main().catch(async error=>{
   console.error(error);
