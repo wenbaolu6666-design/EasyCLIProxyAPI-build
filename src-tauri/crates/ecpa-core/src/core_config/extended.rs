@@ -21,6 +21,19 @@ pub(crate) struct ExtendedConfigResult {
     restart_required: bool,
 }
 
+const DEFAULT_ON_CODEX_SWITCHES: &[&str] = &[
+    "client/codex/enable-apply-patch",
+    "client/codex/optimize-multi-agent-v2",
+];
+
+// Read provider aliases before flat codex settings. Legacy writes still use PATHS.
+pub(super) const CODEX_PROVIDER_ALIASES: &[(&str, &str)] = &[
+    ("client/codex/enable-apply-patch", "oauth/providers/codex/enable-apply-patch"),
+    ("client/codex/optimize-multi-agent-v2", "oauth/providers/codex/optimize-multi-agent-v2"),
+    ("client/codex/enable-apply-patch", "providers/codex/enable-apply-patch"),
+    ("client/codex/optimize-multi-agent-v2", "providers/codex/optimize-multi-agent-v2"),
+];
+
 // Longest prefixes come first. Keep legacy files in their existing layout;
 // a native v8 file always reads the new spelling before a legacy fallback.
 const PATHS: &[(&str, &str)] = &[
@@ -146,25 +159,18 @@ pub(crate) fn extended_config_view(document: &serde_norway::Value) -> Result<Jso
         return Err("Kernel configuration root must be a mapping".into());
     }
     let mut config = original.clone();
-    for field in ["enable-apply-patch", "optimize-multi-agent-v2"] {
-        let legacy = parts(&format!("oauth/providers/codex/{field}"));
-        let native = parts(&format!("client/codex/{field}"));
-        if let Some(old) = at(&config, &legacy).cloned() {
-            if at(&config, &native).is_none() {
-                set(&mut config, &native, Some(old))?;
-            }
-            set(&mut config, &legacy, None)?;
-        }
-        if at(&config, &native).is_none() {
-            set(&mut config, &native, Some(Json::Bool(true)))?;
-        }
-    }
-    for (native, legacy) in PATHS {
+    for (native, legacy) in CODEX_PROVIDER_ALIASES.iter().chain(PATHS) {
         let (native, legacy) = (parts(native), parts(legacy));
         if let Some(old) = at(&config, &legacy).cloned() {
             let value = at(&config, &native).map_or_else(|| old.clone(), |new| with_fallback(new, &old));
             set(&mut config, &legacy, None)?;
             set(&mut config, &native, Some(value))?;
+        }
+    }
+    for path in DEFAULT_ON_CODEX_SWITCHES {
+        let native = parts(path);
+        if at(&config, &native).is_none() {
+            set(&mut config, &native, Some(Json::Bool(true)))?;
         }
     }
     if original.get("api-keys").is_some_and(Json::is_array) {
@@ -544,7 +550,13 @@ pub(crate) fn prepare_extended_patch(content: &str, changes: &[ExtendedConfigCha
         if !change.remove {
             validate_value(&change.path, &change.value, &before)?;
         }
-        set(&mut native, &change.path, (!change.remove).then(|| change.value.clone()))?;
+        // Persist the same defaults used at startup so a live reload also sees them.
+        let value = if change.remove {
+            DEFAULT_ON_CODEX_SWITCHES.contains(&change.path.join("/").as_str()).then_some(Json::Bool(true))
+        } else {
+            Some(change.value.clone())
+        };
+        set(&mut native, &change.path, value)?;
     }
     validate_cross_field_constraints(&before, &native, changes)?;
 
@@ -565,10 +577,8 @@ pub(crate) fn prepare_extended_patch(content: &str, changes: &[ExtendedConfigCha
     }
     let mappings: Vec<(Vec<String>, Vec<String>)> = PATHS
         .iter()
+        .chain(CODEX_PROVIDER_ALIASES)
         .map(|(n, l)| (parts(n), parts(l)))
-        .chain(["enable-apply-patch", "optimize-multi-agent-v2"].into_iter().map(|f| {
-            (parts(&format!("client/codex/{f}")), parts(&format!("oauth/providers/codex/{f}")))
-        }))
         .collect();
     for change in changes {
         if at(&before, &change.path) == at(&native, &change.path) { continue; }
