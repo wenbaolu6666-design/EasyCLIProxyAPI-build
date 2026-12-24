@@ -53,7 +53,7 @@ const agentBefore = [codex,agy,zcode,agySettings].map(read);
 const port = 19372;
 const child = spawn(exe, [], { cwd:app, windowsHide:true, env:{...process.env, HOME:home,
   CODEX_HOME:path.dirname(codex), WEBVIEW2_USER_DATA_FOLDER:path.join(home,'webview'),
-  ECPA_UI_TEST_PROFILE:home, ECPA_UI_TEST_DEBUG_PORT:String(port),
+  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+' --remote-debugging-address=127.0.0.1 --disable-gpu --no-first-run',
 }, stdio:'inherit' });
 let browser, page;
 async function until(fn, label, timeout = 45000) {

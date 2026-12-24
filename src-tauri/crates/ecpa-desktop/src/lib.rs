@@ -209,14 +209,6 @@ pub fn run(
     services: Arc<dyn AppShellServices>,
     build_context: fn() -> tauri::Context<tauri::Wry>,
 ) {
-    #[cfg(target_os = "windows")]
-    fn windows_ui_test_debug_port() -> Option<u16> {
-        let profile = std::env::var_os("ECPA_UI_TEST_PROFILE")?;
-        if profile.is_empty() { return None; }
-        let port = std::env::var("ECPA_UI_TEST_DEBUG_PORT").ok()?.parse::<u16>().ok()?;
-        (port != 0).then_some(port)
-    }
-
     ecpa_core::init_build_info(build_info);
     if let Some(code) = services.try_run_helper_subcommand() {
         if code != 0 { std::process::exit(code); }
@@ -253,19 +245,6 @@ pub fn run(
 
     #[allow(unused_mut)]
     let mut context = build_context();
-    #[cfg(target_os = "windows")]
-    if let Some(port) = windows_ui_test_debug_port()
-        .filter(|port| context.config().app.windows.iter().any(|window| window.label == "main"))
-    {
-        for window in &mut context.config_mut().app.windows {
-            if window.label == "main" {
-                let args = window.additional_browser_args.get_or_insert_with(String::new);
-                args.push_str(&format!(
-                    " --remote-debugging-port={port} --remote-debugging-address=127.0.0.1 --disable-gpu --no-first-run"
-                ));
-            }
-        }
-    }
     #[cfg(target_os = "linux")]
     linux_graphics::configure_main_window(context.config_mut());
 
