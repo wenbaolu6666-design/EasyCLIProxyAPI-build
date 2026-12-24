@@ -13,6 +13,11 @@ on:
         required: false
         type: string
         default: ''
+      webview_debug_port:
+        description: Optional loopback WebView2 debugging port for packaged UI tests
+        required: false
+        type: string
+        default: ''
       release_tag:
         description: Optional tag to create after all builds pass (leave empty to build artifacts only)
         required: false
@@ -302,6 +307,14 @@ jobs:
           key: core-v2-${{ matrix.os }}-${{ matrix.arch }}-${{ hashFiles('core-version.txt') }}
       - name: Apply release version
         run: node scripts/set-version.mjs "${{ needs.version.outputs.version }}"
+      - name: Enable WebView2 debugging for packaged UI test
+        if: matrix.os == 'windows' && matrix.arch == 'amd64' && inputs.webview_debug_port != ''
+        shell: pwsh
+        env:
+          WEBVIEW_DEBUG_PORT: ${{ inputs.webview_debug_port }}
+        run: |
+          if ($env:WEBVIEW_DEBUG_PORT -notmatch '^[0-9]{4,5}$') { throw 'Invalid WebView2 debug port' }
+          node -e "const fs=require('fs');const p='src-tauri/tauri.conf.json';const c=JSON.parse(fs.readFileSync(p,'utf8'));const w=c.app.windows.find(x=>x.label==='main');if(!w)throw new Error('main window missing');w.additionalBrowserArgs=[w.additionalBrowserArgs,'--remote-debugging-port='+process.env.WEBVIEW_DEBUG_PORT,'--remote-debugging-address=127.0.0.1','--disable-gpu','--no-first-run'].filter(Boolean).join(' ');fs.writeFileSync(p,JSON.stringify(c,null,2)+'\n')"
       - name: Resolve release package name
         id: package
         shell: bash
@@ -649,6 +662,7 @@ jobs:
         env:
           TEST_TAG: ${{ inputs.release_tag }}
           BUILD_RUN: ${{ inputs.smoke_run }}
+          WEBVIEW_DEBUG_PORT: ${{ inputs.webview_debug_port }}
         run: |
           if ($env:TEST_TAG -notmatch '^v0\.3\.159-test\.mcp-skills\.\d+$') { throw "Unexpected package" }
           $zip = Get-ChildItem -LiteralPath bundle -File -Filter '*.zip' | Select-Object -First 1

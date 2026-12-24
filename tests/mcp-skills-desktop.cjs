@@ -50,10 +50,10 @@ for (let i=0; i<240; i++) write(path.join(zRoot,'local-'+i,'SKILL.md'), '# Local
 for (const dir of [path.join(home,'.codex/skills'),path.join(home,'.gemini/config/skills')]) fs.symlinkSync(skillRoot,dir,'junction');
 const fixtureOptions = { executableOverrides:{codex:process.execPath, 'antigravity-cli':process.execPath, zcode:process.execPath} };
 const agentBefore = [codex,agy,zcode,agySettings].map(read);
-const port = 19372;
+const port = Number(process.env.WEBVIEW_DEBUG_PORT || 19372);
+if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid WebView2 debug port');
 const child = spawn(exe, [], { cwd:app, windowsHide:true, env:{...process.env, HOME:home,
   CODEX_HOME:path.dirname(codex), WEBVIEW2_USER_DATA_FOLDER:path.join(home,'webview'),
-  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+' --remote-debugging-address=127.0.0.1 --disable-gpu --no-first-run',
 }, stdio:'inherit' });
 let browser, page;
 async function until(fn, label, timeout = 45000) {
