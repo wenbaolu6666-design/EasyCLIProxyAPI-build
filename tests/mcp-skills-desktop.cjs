@@ -253,6 +253,7 @@ async function main() {
   await toggle('.skill-detail-panel','ZCode');
   assert.ok(fs.existsSync(copy));
   assert.ok(!fs.existsSync(path.join(zRoot,'sync-demo','helpers','_queue')));
+  await page.locator('.skill-detail-header-controls button').click();
   write(copy,'# Agent updated this skill\n');
   await runSync();
   assert.equal(read(demoFile),'# Agent updated this skill\n');
@@ -262,7 +263,6 @@ async function main() {
   assert.equal(read(agySettings),agentBefore[3]);
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Emulation.setDeviceMetricsOverride',{width:760,height:820,deviceScaleFactor:1,mobile:false});
-  await page.locator('.skill-detail-header-controls button').click();
   await page.locator('#mcp-subpage-tab-servers').click();
   await selectServer('documents');
   await snap('05-narrow');
