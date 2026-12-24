@@ -31,8 +31,6 @@ type SkillSourceFilter = 'all' | SkillSource;
 type LoadError = { tone: 'warn' | 'error'; message: string };
 type KvPair = { id: string; key: string; value: string };
 type ServerDialogTarget = { mode: 'add' | 'edit'; server?: McpServer; duplicate?: boolean };
-type ManageScope = 'center' | `agent:${string}`;
-type ScopeItem = { value: ManageScope; label: ReactNode; title?: string };
 type TranslateFn = (key: McpSkillsMessageKey, vars?: Record<string, string | number>) => string;
 type NotifyFn = (tone: NoticeLevel, message: string) => void;
 type ServerActions = {
@@ -63,13 +61,6 @@ const fromKvPairs = (pairs: KvPair[]): Record<string, string> =>
   Object.fromEntries(pairs.flatMap(({ key, value }) => (key.trim() ? [[key.trim(), value]] : [])));
 const matchesServerQuery = (s: McpServer, q: string) =>
   [s.name, s.command, s.url, s.description, ...Object.values(s.clientNames ?? {})].some((v) => (v ?? '').toLowerCase().includes(q));
-const AGENT_SCOPE_PREFIX = 'agent:';
-const agentScope = (clientId: string): ManageScope => `${AGENT_SCOPE_PREFIX}${clientId}`;
-const getScopeClientId = (scope: ManageScope): string | null => scope === 'center' ? null : scope.slice(AGENT_SCOPE_PREFIX.length);
-const effectiveEnabled = (enabled: boolean, clients: Record<string, boolean> | undefined, clientId: string | null) =>
-  enabled && (clientId === null || Boolean(clients?.[clientId]));
-const hasClientBinding = (clients: Record<string, boolean> | undefined, clientId: string) =>
-  Boolean(clients && Object.prototype.hasOwnProperty.call(clients, clientId));
 
 async function withPreviewFallback<T>(run: () => Promise<T>, fallback: () => T): Promise<T> {
   try { return await run(); } catch (err) { if (hasBackend() || !isPreviewCommandMissing(err)) throw err; return fallback(); }
@@ -155,26 +146,29 @@ const StatusSwitch = ({ name, enabled, rowError, disabled, title, onToggle }: {
   );
 };
 
-const AgentBadges = memo(function AgentBadges({ clients, bindings, enabled, scopeClient }: {
-  clients: AgentToolClient[]; bindings?: Record<string, boolean>; enabled: boolean; scopeClient: AgentToolClient | null;
+const InlineAgentToggles = memo(function InlineAgentToggles({ server, clients, conflicts, onToggle }: {
+  server: McpServer; clients: AgentToolClient[]; conflicts: AgentToolSyncConflict[];
+  onToggle: (server: McpServer, client: string, enabled: boolean) => void;
 }) {
   const t = useMcpT();
-  const visible = clients.filter((client) => hasClientBinding(bindings, client.id) || scopeClient?.id === client.id);
-  if (visible.length === 0) {
-    return <span className="mcp-agent-badges"><span className="mcp-agent-badge mcp-agent-badge--center">{t('centerOnly')}</span></span>;
-  }
+  if (clients.length === 0) return <span className="mcp-field-hint">{t('noDetectedAgents')}</span>;
   return (
-    <span className="mcp-agent-badges" aria-label={t('targetAgents')}>
-      {visible.map((client) => {
-        const active = Boolean(enabled && bindings?.[client.id]);
+    <div className="mcp-row-agent-targets" role="group" aria-label={t('targetAgents')}>
+      {clients.map((client) => {
+        const conflict = conflicts.some((item) => item.kind === 'mcp' && item.id === server.id && item.client === client.id);
+        const checked = Boolean(server.enabled && server.clients?.[client.id]);
+        const disabled = !server.enabled || Boolean(conflict);
+        const title = !server.enabled ? t('masterOff') : conflict ? t('resolveConflictFirst') : undefined;
         return (
-          <span key={client.id} className={`mcp-agent-badge${active ? ' active' : ''}`} data-agent-id={client.id}>
-            <span className="mcp-agent-badge-dot" aria-hidden="true" />
-            {client.name}
-          </span>
+          <label key={client.id} className={`mcp-row-agent-chip${checked ? ' selected' : ''}`} data-agent-id={client.id} title={title}>
+            <input type="checkbox" checked={checked} disabled={disabled}
+              aria-label={t('enabledStatus', { name: `${client.name} · ${server.name}` })}
+              onChange={(event) => onToggle(server, client.id, event.target.checked)} />
+            <span>{checked ? <Check size={12} aria-hidden="true" /> : null}{client.name}</span>
+          </label>
         );
       })}
-    </span>
+    </div>
   );
 });
 
@@ -335,16 +329,12 @@ function ListSection({ loading, skeleton, error, spacedError, onRetry, total, fi
   );
 }
 
-const ServerRow = memo(function ServerRow({ server, selected, rowError, actions, clients, scopeClient, conflicts, onClientToggle }: {
-  server: McpServer; selected: boolean; rowError?: string; actions: ServerActions; clients: AgentToolClient[];
-  scopeClient: AgentToolClient | null; conflicts: AgentToolSyncConflict[];
+const ServerRow = memo(function ServerRow({ server, selected, rowError, actions, clients, conflicts, onClientToggle }: {
+  server: McpServer; selected: boolean; rowError?: string; actions: ServerActions; clients: AgentToolClient[]; conflicts: AgentToolSyncConflict[];
   onClientToggle: (server: McpServer, client: string, enabled: boolean) => void;
 }) {
   const t = useMcpT();
   const cmdOrUrl = server.transport === 'stdio' ? [server.command, ...(server.args ?? [])].filter(Boolean).join(' ') : server.url ?? '';
-  const scopeEnabled = effectiveEnabled(server.enabled, server.clients, scopeClient?.id ?? null);
-  const scopeConflict = scopeClient ? conflicts.some((item) => item.kind === 'mcp' && item.id === server.id && item.client === scopeClient.id) : false;
-  const toggleScope = () => scopeClient ? onClientToggle(server, scopeClient.id, !scopeEnabled) : actions.toggle(server);
   const rowButtons = [
     ['edit', Edit3, t('editServer', { name: server.name }), false, () => actions.edit(server)],
     ['dup', Copy, t('duplicateServer', { name: server.name }), false, () => actions.duplicate(server)],
@@ -353,11 +343,10 @@ const ServerRow = memo(function ServerRow({ server, selected, rowError, actions,
   return (
     <div role="listitem" className={`mcp-server-row-button ${selected ? 'active' : ''}`}>
       <button type="button" className="mcp-server-row-select" aria-pressed={selected} onClick={() => actions.select(server.id)}>
-        <StatusDot active={scopeEnabled} />
+        <StatusDot active={server.enabled} />
         <span className="mcp-server-row-info">
           <span className="mcp-server-row-heading"><span className="mcp-server-name">{server.name}</span><TransportBadge transport={server.transport} /></span>
           <span className="mcp-server-row-desc-line" title={cmdOrUrl}>{cmdOrUrl || t('none')}</span>
-          <AgentBadges clients={clients} bindings={server.clients} enabled={server.enabled} scopeClient={scopeClient} />
         </span>
       </button>
       <div className="mcp-server-row-right">
@@ -369,8 +358,13 @@ const ServerRow = memo(function ServerRow({ server, selected, rowError, actions,
             </button>
           ))}
         </div>
-        <StatusSwitch name={scopeClient ? `${scopeClient.name} · ${server.name}` : server.name} enabled={scopeEnabled} rowError={rowError}
-          disabled={scopeConflict} title={scopeConflict ? t('resolveConflictFirst') : undefined} onToggle={toggleScope} />
+        <div className="mcp-master-switch">
+          <span className="mcp-master-switch-label">{t('masterSwitch')}</span>
+          <StatusSwitch name={server.name} enabled={server.enabled} rowError={rowError} onToggle={() => actions.toggle(server)} />
+        </div>
+      </div>
+      <div className="mcp-server-row-agent-bar">
+        <InlineAgentToggles server={server} clients={clients} conflicts={conflicts} onToggle={onClientToggle} />
       </div>
     </div>
   );
@@ -470,15 +464,10 @@ const ServerDetailPanel = memo(function ServerDetailPanel({ server, clients, con
   );
 });
 
-const SkillCard = memo(function SkillCard({ skill, selected, rowError, clients, scopeClient, conflicts, onSelect, onToggle, onClientToggle }: {
-  skill: SkillEntry; selected: boolean; rowError?: string; clients: AgentToolClient[]; scopeClient: AgentToolClient | null;
-  conflicts: AgentToolSyncConflict[]; onSelect: (id: string) => void; onToggle: (s: SkillEntry) => void;
-  onClientToggle: (skill: SkillEntry, client: string, enabled: boolean) => void;
+const SkillCard = memo(function SkillCard({ skill, selected, rowError, onSelect, onToggle }: {
+  skill: SkillEntry; selected: boolean; rowError?: string; onSelect: (id: string) => void; onToggle: (s: SkillEntry) => void;
 }) {
   const t = useMcpT();
-  const scopeEnabled = effectiveEnabled(skill.enabled, skill.clients, scopeClient?.id ?? null);
-  const scopeConflict = scopeClient ? conflicts.some((item) => item.kind === 'skill' && item.id === skill.path && item.client === scopeClient.id) : false;
-  const toggleScope = () => scopeClient ? onClientToggle(skill, scopeClient.id, !scopeEnabled) : onToggle(skill);
   return (
     <div role="listitem" className={`skill-card ${selected ? 'active' : ''}`}>
       <button type="button" className="skill-card-select" aria-pressed={selected} onClick={() => onSelect(skill.path)}>
@@ -487,7 +476,6 @@ const SkillCard = memo(function SkillCard({ skill, selected, rowError, clients, 
           <span className={`skill-source-badge source-${skill.source}`}>{t(SKILL_SOURCE_KEYS[skill.source])}</span>
         </span>
         <span className="skill-card-description" title={skill.description}>{skill.description || t('noDescription')}</span>
-        <AgentBadges clients={clients} bindings={skill.clients} enabled={skill.enabled} scopeClient={scopeClient} />
         <span className="skill-card-meta-line muted">
           <span className="skill-card-file-count">{t('filesCount', { count: skill.fileCount })}</span>
           <span className="skill-card-meta-dot">·</span>
@@ -495,8 +483,7 @@ const SkillCard = memo(function SkillCard({ skill, selected, rowError, clients, 
         </span>
       </button>
       <div className="skill-card-switch-wrap">
-        <StatusSwitch name={scopeClient ? `${scopeClient.name} · ${skill.name}` : skill.name} enabled={scopeEnabled} rowError={rowError}
-          disabled={Boolean(scopeConflict)} title={scopeConflict ? t('resolveConflictFirst') : undefined} onToggle={toggleScope} />
+        <StatusSwitch name={skill.name} enabled={skill.enabled} rowError={rowError} onToggle={() => onToggle(skill)} />
       </div>
     </div>
   );
@@ -807,7 +794,6 @@ export function McpSkillsPage() {
   const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
   const [serverSearch, setServerSearch] = useState('');
   const [serverFilter, setServerFilter] = useState<ServerFilter>('all');
-  const [manageScope, setManageScope] = useState<ManageScope>('center');
   const [confirmingDeleteServerId, setConfirmingDeleteServerId] = useState<string | null>(null);
   const [serverDialog, setServerDialog] = useState<ServerDialogTarget | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
@@ -866,37 +852,13 @@ export function McpSkillsPage() {
 
   useEffect(() => { void loadData(); }, []);
 
-  const scopeClients = useMemo(
-    () => agentClients.filter((client) => activeTab === 'mcp' ? client.mcpSupported : client.skillSupported),
-    [activeTab, agentClients],
-  );
-  const activeScopeClient = useMemo(() => {
-    const clientId = getScopeClientId(manageScope);
-    return clientId ? scopeClients.find((client) => client.id === clientId) ?? null : null;
-  }, [manageScope, scopeClients]);
-  const activeClientId = activeScopeClient?.id ?? null;
-  const effectiveScope: ManageScope = activeScopeClient ? agentScope(activeScopeClient.id) : 'center';
-  const scopeItems = useMemo<ScopeItem[]>(() => {
-    const items: ScopeItem[] = [{
-      value: 'center',
-      label: t('centerScope'),
-      title: t('centerScopeHint'),
-    }];
-    for (const client of scopeClients) {
-      items.push({
-        value: agentScope(client.id),
-        label: client.name,
-        title: t('agentScopeHint', { name: client.name }),
-      });
-    }
-    return items;
-  }, [scopeClients, t]);
+  const mcpClients = useMemo(() => agentClients.filter((client) => client.mcpSupported), [agentClients]);
 
   const serverFilterOptions = useMemo(() => {
     const counts: Record<ServerFilter, number> = { all: servers.length, enabled: 0, stdio: 0, http: 0, sse: 0 };
-    for (const s of servers) { if (effectiveEnabled(s.enabled, s.clients, activeClientId)) counts.enabled += 1; counts[s.transport] += 1; }
+    for (const s of servers) { if (s.enabled) counts.enabled += 1; counts[s.transport] += 1; }
     return SERVER_FILTERS.map((k) => [k, t(k), counts[k]] as [ServerFilter, string, number]);
-  }, [activeClientId, servers, t]);
+  }, [servers, t]);
 
   const skillFilterOptions = useMemo(() => {
     const counts: Record<SkillSourceFilter, number> = { all: skills.length, openclaw: 0, workshop: 0, project: 0, custom: 0 };
@@ -907,20 +869,19 @@ export function McpSkillsPage() {
   const filteredServers = useMemo(() => {
     const q = serverSearch.trim().toLowerCase();
     return servers.filter((s) =>
-      (serverFilter === 'all' || (serverFilter === 'enabled' ? effectiveEnabled(s.enabled, s.clients, activeClientId) : s.transport === serverFilter))
-      && (!q || matchesServerQuery(s, q)),
+      (serverFilter === 'all' || (serverFilter === 'enabled' ? s.enabled : s.transport === serverFilter)) && (!q || matchesServerQuery(s, q)),
     );
-  }, [activeClientId, servers, serverFilter, serverSearch]);
+  }, [servers, serverFilter, serverSearch]);
 
   const selectedServer = useMemo(() => filteredServers.find((s) => s.id === selectedServerId) ?? filteredServers[0] ?? null, [filteredServers, selectedServerId]);
 
   const filteredSkills = useMemo(() => {
     const q = skillSearch.trim().toLowerCase();
     return skills.filter((s) =>
-      (!skillEnabledOnly || effectiveEnabled(s.enabled, s.clients, activeClientId)) && (skillSourceFilter === 'all' || s.source === skillSourceFilter)
+      (!skillEnabledOnly || s.enabled) && (skillSourceFilter === 'all' || s.source === skillSourceFilter)
       && (!q || [s.name, s.description, s.path].some((v) => (v ?? '').toLowerCase().includes(q))),
     );
-  }, [activeClientId, skills, skillSourceFilter, skillEnabledOnly, skillSearch]);
+  }, [skills, skillSourceFilter, skillEnabledOnly, skillSearch]);
 
   const selectedSkill = useMemo(() => (selectedSkillPath ? skills.find((s) => s.path === selectedSkillPath) ?? null : null), [skills, selectedSkillPath]);
 
@@ -1094,19 +1055,6 @@ export function McpSkillsPage() {
         </nav>
       </header>
 
-      {scopeClients.length > 0 && (
-        <section className="mcp-agent-scope-bar" aria-label={t('agentScope')}>
-          <div className="mcp-agent-scope-copy">
-            <span className="mcp-agent-scope-title">{t('agentScope')}</span>
-            <span className="mcp-agent-scope-hint">
-              {activeScopeClient ? t('agentScopeHint', { name: activeScopeClient.name }) : t('centerScopeHint')}
-            </span>
-          </div>
-          <SegmentedControl className="mcp-agent-scope-tabs" aria-label={t('agentScope')} value={effectiveScope}
-            onChange={setManageScope} items={scopeItems} disabled={writing} />
-        </section>
-      )}
-
       {actionNotice && (
         <div className="mcp-action-notice-wrap">
           <Notice tone={actionNotice.tone} variant="box" onDismiss={() => setActionNotice(null)}>{actionNotice.message}</Notice>
@@ -1192,7 +1140,7 @@ export function McpSkillsPage() {
                   noMatch={{ title: 'noSearchResults', hint: 'noSearchResultsHint', onReset: () => { setServerSearch(''); setServerFilter('all'); } }}>
                   {filteredServers.map((server) => (
                     <ServerRow key={server.id} server={server} selected={selectedServer?.id === server.id} rowError={rowErrors[server.id]} actions={serverActions}
-                      clients={scopeClients} scopeClient={activeScopeClient} conflicts={syncConflicts} onClientToggle={handleServerClientToggle} />
+                      clients={mcpClients} conflicts={syncConflicts} onClientToggle={handleServerClientToggle} />
                   ))}
                 </ListSection>
               </div>
@@ -1261,8 +1209,7 @@ export function McpSkillsPage() {
                   <div className="skills-grid" role="list">
                     {filteredSkills.map((skill) => (
                       <SkillCard key={skill.path} skill={skill} selected={selectedSkill?.path === skill.path}
-                        rowError={rowErrors[skill.path]} clients={scopeClients} scopeClient={activeScopeClient} conflicts={syncConflicts}
-                        onSelect={setSelectedSkillPath} onToggle={handleToggleSkill} onClientToggle={handleSkillClientToggle} />
+                        rowError={rowErrors[skill.path]} onSelect={setSelectedSkillPath} onToggle={handleToggleSkill} />
                     ))}
                   </div>
                 </ListSection>
