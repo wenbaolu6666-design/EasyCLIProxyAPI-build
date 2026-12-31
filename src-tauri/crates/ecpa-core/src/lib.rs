@@ -728,6 +728,8 @@ pub struct AgentConfigStatus {
     pub current_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_base_url: Option<String>,
     pub oauth_configuration: bool,
     pub codex_native_oauth: bool,
     pub codex_openai_provider: bool,
@@ -1134,6 +1136,8 @@ pub struct CoreMetadata {
     pub version: String,
     pub asset_name: String,
     pub installed_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_install_id: Option<String>,
 }
 
 struct DownloadedArchive {
